@@ -1891,3 +1891,21 @@ int picoemu_pio_state(int block, int sm, uint32_t *pc, uint32_t *txlevel,
     if (stalled) *stalled = s->stalled ? 1 : 0;
     return 0;
 }
+
+int picoemu_pio_drain_ws2812(int block, int sm, uint32_t *out_rgb, int max_pixels) {
+    pio_sm_t *s = pio_tap_sm(block, sm);
+    if (!s || !out_rgb || max_pixels <= 0) return -1;
+    int avail = (int)s->rx_fifo.count;
+    if (avail <= 0) return 0;
+    int limit = avail < max_pixels ? avail : max_pixels;
+    int written = 0;
+    for (int i = 0; i < limit; i++) {
+        uint32_t w = 0;
+        if (!fifo_pop(&s->rx_fifo, &w)) break;
+        uint32_t g = (w >> 24) & 0xffu;
+        uint32_t r = (w >> 16) & 0xffu;
+        uint32_t b = (w >> 8) & 0xffu;
+        out_rgb[written++] = (r << 16) | (g << 8) | b;
+    }
+    return written;
+}

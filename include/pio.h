@@ -268,6 +268,9 @@ int picoemu_pio_tx_push(int block, int sm, uint32_t word);
 int picoemu_pio_rx_pop(int block, int sm, uint32_t *word);
 int picoemu_pio_state(int block, int sm, uint32_t *pc, uint32_t *txlevel,
                       uint32_t *rxlevel, int *stalled);
+/* Drain GRB words (bits 31:8) from a PIO SM RX FIFO and pack into 0xRRGGBB pixels.
+ * Returns number of pixels written (0 if empty, -1 on bad args). */
+int picoemu_pio_drain_ws2812(int block, int sm, uint32_t *out_rgb, int max_pixels);
 
 /* Execute one PIO instruction on a specific SM */
 void     pio_sm_exec(int pio_num, int sm_num, uint16_t instr);
