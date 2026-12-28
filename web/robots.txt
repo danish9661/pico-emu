@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+
+# Skip large runtime WASM/firmware assets to preserve crawl budget.
+Disallow: /*.wasm$
+Disallow: /*.uf2$
+Disallow: /*.bin$
+
+Sitemap: https://pico-emu.danish9661.me/sitemap.xml

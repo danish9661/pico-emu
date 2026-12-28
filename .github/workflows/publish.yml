@@ -55,7 +55,10 @@ jobs:
               main: "picoemu.wasm.js",
               bin: { "pico-emu": "cli.js", picoemu: "cli.js" },
               license: "MIT",
-              repository: { type: "git", url: "https://github.com/danish9661/pico-emulator.git" },
+              repository: { type: "git", url: "git+https://github.com/danish9661/pico-emu.git" },
+              homepage: "https://pico-emu.danish9661.me/",
+              bugs: { url: "https://github.com/danish9661/pico-emu/issues" },
+              keywords: ["raspberry-pi-pico", "pico", "pico-w", "pico-2", "pico-2-w", "rp2040", "rp2350", "w5500-evb-pico", "w6300-evb-pico", "enc28j60", "emulator", "wasm", "webassembly", "cortex-m0plus", "cortex-m33", "riscv", "hazard3", "uf2", "micropython"],
               files: ["picoemu.wasm.js", "picoemu.wasm.threads.js", "picoemu.wasm.wasm", "picoemu.wasm.threads.wasm", "picoemu_worker.js", "cli.js", "index.html", "about.html", "docs.html", "site.css", "favicon.ico", "picoemu-logo.png", "README.md", "firmware/*.uf2"],
             };
             fs.writeFileSync("web/package.json", JSON.stringify(pkg, null, 2) + "\n");

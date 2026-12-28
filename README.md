@@ -1,16 +1,38 @@
-# picoemu – RP2040/RP2350 Emulator (WebAssembly)
+# Pico-emu (`pico-emu`) — Raspberry Pi Pico / Pico W / Pico 2 Emulator (RP2040 & RP2350)
 
 [![npm version](https://img.shields.io/npm/v/pico-emu.svg)](https://www.npmjs.com/package/pico-emu)
 [![npm downloads](https://img.shields.io/npm/dm/pico-emu.svg)](https://www.npmjs.com/package/pico-emu)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Tests](https://github.com/danish9661/pico-emulator/actions/workflows/test.yml/badge.svg)](https://github.com/danish9661/pico-emulator/actions/workflows/test.yml)
-[![Pages](https://github.com/danish9661/pico-emulator/actions/workflows/pages.yml/badge.svg)](https://danish9661.github.io/pico-emulator/)
+[![Tests](https://github.com/danish9661/pico-emu/actions/workflows/test.yml/badge.svg)](https://github.com/danish9661/pico-emu/actions/workflows/test.yml)
+[![Pages](https://github.com/danish9661/pico-emu/actions/workflows/pages.yml/badge.svg)](https://pico-emu.danish9661.me/)
 
 > **Credit:** Fork of [Night-Traders-Dev/Bramble](https://github.com/Night-Traders-Dev/Bramble) (MIT, © 2025 Night-Traders-Dev) — original M0+ core, peripherals and tests. Port, RP2350 cores (M33 + RV32), W6300 model, browser UI and all work since by [danish9661](https://github.com/danish9661) (© 2026, see [LICENSE](LICENSE)).
 
-A from-scratch emulator for Raspberry Pi RP2040 and RP2350 microcontrollers, supporting both ARM Cortex-M0+ (Thumb) and RISC-V Hazard3 (RV32IMAC) cores. Loads and executes UF2 and ELF firmware with accurate memory mapping and peripheral emulation. Compiles to WebAssembly via Emscripten for browser execution at ~8-10× speed over pure-JS emulators.
+An open-source **Raspberry Pi Pico emulator** for **RP2040** and **RP2350**
+microcontrollers, supporting **ARM Cortex-M0+**, **ARM Cortex-M33**
+(TrustZone + Helium MVE + FPU), and **RISC-V Hazard3 (RV32IMAC)** cores.
+Loads and executes UF2 and ELF firmware with accurate memory mapping and
+peripheral emulation, compiled to WebAssembly via Emscripten for browser and
+Node.js execution at ~8-10× speed over pure-JS emulators.
 
-**Live demo:** `https://danish9661.github.io/pico-emulator/` (`web/` deployed via GitHub Pages, `web/.nojekyll` + `/.github/workflows/pages.yml`).
+## Supported Raspberry Pi Pico Boards & Flavors
+
+| Board / Flavor | MCU & Core | Highlights |
+| --- | --- | --- |
+| **Raspberry Pi Pico** | RP2040 (dual Cortex-M0+) | UF2/ELF, MicroPython, TinyUSB CDC, littleOS, PIO, DMA, SPI/I2C/UART/PWM |
+| **Raspberry Pi Pico W** | RP2040 + CYW43439 | WiFi + BLE (HCI responder / GATT loopback / live bridge) |
+| **Raspberry Pi Pico 2** | RP2350 (dual Cortex-M33 **or** dual Hazard3 RV32) | TrustZone, DSP, Helium MVE, VFP, MicroPython RP2350, littleOS |
+| **Raspberry Pi Pico 2 W** | RP2350 + CYW43439 | WiFi + BLE on M33 and RV32 |
+| **W5500-EVB-Pico** (`pico-eth`) | RP2040 + WIZnet W5500 | Wired SPI Ethernet (DHCP/HTTP, lwIP, live sockets) |
+| **W5500-EVB-Pico2** (`pico-eth2`) | RP2350 + WIZnet W5500 | Wired SPI Ethernet on M33 & RV32 |
+| **W6300-EVB-Pico** (`pico-w6300`) | RP2040 + WIZnet W6300 | Dual IPv4/IPv6 QSPI Ethernet offload |
+| **W6300-EVB-Pico2** (`pico-w6300-2`) | RP2350 + WIZnet W6300 | Dual IPv4/IPv6 QSPI Ethernet offload on M33 & RV32 |
+| **ENC28J60 Pico** (`pico-enc`) | RP2040/RP2350 + ENC28J60 | SPI Ethernet module (Arduino DHCP demos) |
+
+**Live demo:**
+- **Bench:** https://pico-emu.danish9661.me/
+- **Docs & Support Tables:** https://pico-emu.danish9661.me/docs.html
+- **About:** https://pico-emu.danish9661.me/about.html
 
 **npm:** `npm i pico-emu` — WASM build, browser UI and all demo UF2 firmware ([npmjs.com/package/pico-emu](https://www.npmjs.com/package/pico-emu)).
 

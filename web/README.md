@@ -7,7 +7,7 @@ littleOS, MicroPython, and 40+ bare-metal peripheral demos included.
 Credit: emulation core is a WASM port of
 [Night-Traders-Dev/Bramble](https://github.com/Night-Traders-Dev/Bramble)
 (MIT); WASM build, browser UI and packaging by
-[danish9661/pico-emulator](https://github.com/danish9661/pico-emulator).
+[danish9661/pico-emu](https://github.com/danish9661/pico-emu).
 
 ## Install
 
@@ -54,7 +54,7 @@ mod._picoemu_write_uart(65);     // send 'A' to firmware
 More entry points: `_picoemu_load_elf`, `_picoemu_get_gpio` /
 `_picoemu_set_gpio`, `_picoemu_mem_read32` / `_picoemu_mem_write32`,
 `_picoemu_set_cores`, `_picoemu_is_halted`. Full reference with every
-export: [docs/PICOEMU.md](https://github.com/danish9661/pico-emulator/blob/main/docs/PICOEMU.md).
+export: [docs/PICOEMU.md](https://github.com/danish9661/pico-emu/blob/main/docs/PICOEMU.md).
 
 ## Browser
 
