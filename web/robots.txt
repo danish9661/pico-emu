@@ -6,4 +6,12 @@ Disallow: /*.wasm$
 Disallow: /*.uf2$
 Disallow: /*.bin$
 
+# Skip Emscripten MEMFS virtual dump filenames referenced in inline JS.
+Disallow: /heatmap.csv
+Disallow: /coverage.bin
+Disallow: /trace.bin
+Disallow: /profile.csv
+Disallow: /callgraph.dot
+Disallow: /gpio.vcd
+
 Sitemap: https://pico-emu.danish9661.me/sitemap.xml
