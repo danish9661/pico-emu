@@ -490,6 +490,18 @@ uint32_t rv_mem_read32(rv_membus_state_t *bus, uint32_t addr) {
         return uart_read32(0, addr & 0xFFFu);
     if ((addr & ~0x3FFFu) == RP2350_UART1_BASE)
         return uart_read32(1, addr & 0xFFFu);
+    if ((addr & ~0x3FFFu) == RP2350_PIO2_BASE) {
+        extern uint32_t pio_read32(int pio_num, uint32_t offset);
+        return pio_read32(2, addr & 0xFFFu);
+    }
+    if ((addr & ~0x3FFFu) == RP2350_PIO0_BASE) {
+        extern uint32_t pio_read32(int pio_num, uint32_t offset);
+        return pio_read32(0, addr & 0xFFFu);
+    }
+    if ((addr & ~0x3FFFu) == RP2350_PIO1_BASE) {
+        extern uint32_t pio_read32(int pio_num, uint32_t offset);
+        return pio_read32(1, addr & 0xFFFu);
+    }
 
     /* CLINT registers (in SIO space) */
     if (rv_clint_match(addr))

@@ -28,7 +28,7 @@ fi
 
 mkdir -p web
 
-COMMON_FLAGS="-O3 -msimd128 -Wall -Wno-macro-redefined -Wno-logical-not-parentheses -Wno-format"
+COMMON_FLAGS="-O3 -flto -msimd128 -Wall -Wno-macro-redefined -Wno-logical-not-parentheses -Wno-format"
 INCLUDES="-Iinclude/ -Iinclude/rp2350_rv -Iinclude/rp2350_arm"
 
 SOURCES=(
@@ -41,7 +41,7 @@ SOURCES=(
   src/fatfs.c src/w5500.c src/w6300.c src/enc28j60.c src/bme280.c src/cyw43.c
   src/devtools.c src/vnet.c src/sdd.c src/sdd_thermo.c src/sdd_eeprom.c
   src/sdd_jsmirror.c src/i2c_bitbang.c src/sdd_spimirror.c
-  src/rp2350_rv/rv_cpu.c src/rp2350_rv/rv_clint.c
+  src/rp2350_rv/rv_cpu.c src/rp2350_rv/rv_clint.c src/rp2350_rv/rv_wasm_jit.c
   src/rp2350_rv/rv_membus.c src/rp2350_rv/rv_bootrom.c
   src/rp2350_rv/rp2350_periph.c src/rp2350_rv/picobin.c
   src/rp2350_arm/m33_cpu.c
@@ -115,6 +115,7 @@ emcc \
   $INCLUDES $COMMON_FLAGS \
   -s WASM=1 \
   -s ALLOW_MEMORY_GROWTH=1 \
+  -s ALLOW_TABLE_GROWTH=1 \
   -s MODULARIZE=1 \
   -s EXPORT_NAME="PicoemuModule" \
   -s EXPORTED_FUNCTIONS="$EXPORTS" \

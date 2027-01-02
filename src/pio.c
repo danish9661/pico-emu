@@ -1270,8 +1270,12 @@ int pio_match(uint32_t addr) {
 uint32_t pio_read32(int pio_num, uint32_t offset) {
     pio_block_t *p = &pio_state[pio_num];
 
-    for (int sm = 0; sm < PIO_NUM_SM; sm++)
-        sm_sync_fifo_joins(&p->sm[sm]);
+    /* shiftctrl writes/restarts already call sm_sync_fifo_joins(); skip
+     * the 4-SM sync on PIO_FSTAT polling reads for fast MMIO loops. */
+    if (offset != PIO_FSTAT) {
+        for (int sm = 0; sm < PIO_NUM_SM; sm++)
+            sm_sync_fifo_joins(&p->sm[sm]);
+    }
 
     /* RP2350 (v1) relocated/extended register window at 0x128+ */
     if (membus_rp2350_mode && offset >= PIO_RXF_PUTGET_BASE) {
@@ -1306,11 +1310,19 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
         return p->ctrl;
 
     case PIO_FSTAT: {
-        /* Build FSTAT from actual FIFO state */
+        /* Build FSTAT from actual FIFO state. Hoist attachment flags
+         * outside the 4-SM loop so idle PIO polling loops (e.g.
+         * wifi_webserver_rv32) avoid 8 cross-TU calls per read. */
+        extern int w6300_board_enabled(void);
+        extern int w6300_pio_rx_ready(int pio_num, int sm);
+        extern int w6300_pio_is_armed(int pio_num, int sm);
+        int cyw_on = cyw43.enabled && (pio_num == cyw43.pio_num);
+        int w6300_on = w6300_board_enabled();
+        int sd_on = sdcard_pio_bridge_attached();
         uint32_t fstat = 0;
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
             /* CYW43 intercept: PIO0 SM0 reports virtual FIFO status */
-            if (cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm) {
+            if (cyw_on && sm == cyw43.pio_sm) {
                 /* TX always accepts (never full, always "empty" for writes) */
                 fstat |= (1u << (PIO_FSTAT_TXEMPTY_SHIFT + sm));
                 /* RX has data when in read phase */
@@ -1322,23 +1334,19 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
             /* W6300 PIO-QSPI bridge: TX never full (bytes always
              * accepted); RX non-empty while the parser sits in the DATA
              * phase of a READ frame (on-demand serve). */
-            {
-                extern int w6300_pio_rx_ready(int pio_num, int sm);
-                extern int w6300_pio_is_armed(int pio_num, int sm);
-                if (w6300_pio_is_armed(pio_num, sm)) {
-                    fstat |= (1u << (PIO_FSTAT_TXEMPTY_SHIFT + sm));
-                    if (!w6300_pio_rx_ready(pio_num, sm)) {
-                        fstat |= (1u << (PIO_FSTAT_RXEMPTY_SHIFT + sm));
-                    }
-                    continue;
+            if (w6300_on && w6300_pio_is_armed(pio_num, sm)) {
+                fstat |= (1u << (PIO_FSTAT_TXEMPTY_SHIFT + sm));
+                if (!w6300_pio_rx_ready(pio_num, sm)) {
+                    fstat |= (1u << (PIO_FSTAT_RXEMPTY_SHIFT + sm));
                 }
+                continue;
             }
             /* SD PIO-SPI bridge: same treatment — TX always accepts,
              * RX non-empty while card responses are queued. Without
              * this the guest's FIFO polls burn its millisecond
              * timeouts on SM-clocked garbage words (cooperative
              * stepping) and SD init aborts mid-sequence. */
-            if (pio_sm_is_pio_spi(pio_num, sm)) {
+            if (sd_on && pio_sm_is_pio_spi(pio_num, sm)) {
                 fstat |= (1u << (PIO_FSTAT_TXEMPTY_SHIFT + sm));
                 /* RX empty only while CS asserted with no response
                  * queued; with CS high the guest still clocks dummy

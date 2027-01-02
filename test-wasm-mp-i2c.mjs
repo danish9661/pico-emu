@@ -61,10 +61,10 @@ out = execLine('i2c.writeto(60,bytes([0,174]))');
 ok(!out.includes('Traceback'), `writeto no traceback (${JSON.stringify(out.slice(-60))})`);
 
 const pend = mod._picoemu_jsmirror_pending();
-ok(pend === 3, `ring pending==3 after guest writeto (got ${pend})`);
+ok(pend === 4, `ring pending==4 after guest writeto (got ${pend})`);
 const e = ringDrain();
-ok(e.length === 3 && e[0] === 0x00 && e[1] === 0xae && e[2] === 0x200,
-  `ring == [0x00,0xae,STOP] (got ${e.map(x => '0x' + x.toString(16)).join(',')})`);
+ok(e.length === 4 && e[0] === 0x13c && e[1] === 0x00 && e[2] === 0xae && e[3] === 0x200,
+  `ring == [0x13c,0x00,0xae,STOP] (got ${e.map(x => '0x' + x.toString(16)).join(',')})`);
 
 console.log(failures ? 'RESULT: FAIL' : 'RESULT: PASS');
 process.exit(failures ? 1 : 0);

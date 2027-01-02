@@ -302,7 +302,15 @@ int picoemu_load_elf(const uint8_t *data, int len) {
     return ret;
 }
 
+/* Executed-cycle accumulators for WASM 64-cycle USB/UART servicing
+ * (file scope so picoemu_reset() clears stale remainders). */
+static uint32_t rv_svc_acc = 0;
+static uint32_t arm_svc_acc = 0;
+
 void picoemu_reset(void) {
+    rv_svc_acc = 0;
+    arm_svc_acc = 0;
+    { extern void rv_wasm_jit_reset(void); rv_wasm_jit_reset(); }
     /* PIO block state (program words, FIFOs, scratch X/Y, PC, enables) is
      * synchronous machine state and must return to quiescence on reboot —
      * otherwise a prior PIO scenario leaks its program words and X/Y into
@@ -798,6 +806,40 @@ static int picoemu_gdb_service_stopped(void) {
     return 2;
 }
 
+/* Cycle-accurate RV32 CLINT/TIMER0/TIMER1 ticker shared between the outer
+ * WASM loop and rv_run_block()'s MSTATUS_MIE path so timer polls stay
+ * hot inside the superblock loop without freezing guest time. Returns 1
+ * when a fresh timer edge or pending IRQ requires exiting to deliver it. */
+static uint64_t g_last_rv_cycles = 0;
+
+int rv_wasm_tick_timers(uint64_t now_cycles) {
+    int need_exit = 0;
+    if (now_cycles > g_last_rv_cycles) {
+        uint32_t delta = (uint32_t)(now_cycles - g_last_rv_cycles);
+        g_last_rv_cycles = now_cycles;
+        uint64_t mt_before = rv_bus.clint.mtime;
+        rv_clint_tick(&rv_bus.clint, delta);
+        uint32_t us = (uint32_t)(rv_bus.clint.mtime - mt_before);
+        if (us) {
+            uint32_t t0 = timer_state.intr;
+            uint32_t t1 = rv_bus.periph.timer1.intr;
+            timer_tick(us);
+            rp2350_timer1_tick(&rv_bus.periph, us);
+            if ((timer_state.intr & ~t0) != 0) {
+                rv_clint_timer_fired(&rv_bus.clint, 0);
+                need_exit = 1;
+            }
+            if ((rv_bus.periph.timer1.intr & ~t1) != 0) {
+                rv_clint_timer_fired(&rv_bus.clint, 1);
+                need_exit = 1;
+            }
+        }
+    }
+    if ((rv_cores[0].csr[CSR_MIP] & rv_cores[0].csr[CSR_MIE]) != 0)
+        need_exit = 1;
+    return need_exit;
+}
+
 int picoemu_step(int n_instructions) {
     if (timing_config.cycles_per_us == 0)
         timing_set_clock_mhz(1);
@@ -809,9 +851,14 @@ int picoemu_step(int n_instructions) {
      * (re-synced at the watchdog polls below as hits come and go). */
     watchdog_set_debug_paused(0, wasm_gdb_hit && wasm_gdb_hit_core == 0);
     watchdog_set_debug_paused(1, wasm_gdb_hit && wasm_gdb_hit_core == 1);
+    /* Flush any host-queued UART/CDC RX bytes immediately so callers that
+     * write input then call picoemu_step() do not wait for a skipped
+     * `(total & 0x3FF) == 0` alignment boundary. */
+    feed_uart_rx();
 
     if (current_arch == ARCH_RV32) {
         int total = 0;
+        int rv_svc_prev_total = 0;
         uint32_t poll_ctr = 0;
         /* Guest-time ticking is driven by executed hart0 cycles
          * (delta below), matching native main.c's per-instruction
@@ -820,6 +867,7 @@ int picoemu_step(int n_instructions) {
          * 16-aligned, hanging SDK timer-deadline waits (hart1
          * launch handshake) for ~10^4x too many instructions. */
         uint64_t last_rv_cycles = rv_cores[0].cycle_count;
+        g_last_rv_cycles = last_rv_cycles;
         while (total < n_instructions) {
             /* If stopped on breakpoint, service RSP without advancing */
             if (wasm_gdb_hit) {
@@ -856,7 +904,7 @@ int picoemu_step(int n_instructions) {
                  * included); rom-intercept checked once at entry. */
                 if (!rv_rom_intercept(&rv_cores[0])) {
                     int budget = n_instructions - total;
-                    if (budget > 4096) budget = 4096;
+                    if (budget > 8192) budget = 8192;
                     if (budget < 1) budget = 1;
                     int adv = rv_run_block(&rv_cores[0], budget);
                     total += adv > 0 ? adv : 1;
@@ -912,39 +960,47 @@ int picoemu_step(int n_instructions) {
             /* PIO every iteration (W6300 PIO-QSPI bridge depends on
              * per-step SM progression; batching it starved DMA
              * completion — measured eth6300 guest stuck). USB/UART
-             * batched every 64th (ARM-path parity). */
+             * serviced by executed-cycle accumulator: an alignment
+             * test on `total` can be skipped forever when block
+             * advances / WFI fast-forward jumps are not multiples
+             * of 64, which wedged device-mode USB enumeration
+             * (MAIN_CTRL.EN set, SIE_STATUS never raised). */
             pio_step();
-            if ((total & 0x3F) == 0) {
-                usb_step();
-                rv_usb_irq_bridge(&rv_bus);
-                uart_tick();
-            }
-            /* Tick CLINT + TIMER0/TIMER1 by the cycles hart0 actually
-             * executed this block (native parity: 1µs per
-             * cycles_per_us executed cycles). */
             {
-                uint64_t now_cycles = rv_cores[0].cycle_count;
-                uint32_t delta = (uint32_t)(now_cycles - last_rv_cycles);
-                last_rv_cycles = now_cycles;
-                if (delta) {
-                    uint64_t mt_before = rv_bus.clint.mtime;
-                    rv_clint_tick(&rv_bus.clint, delta);
-                    uint32_t us = (uint32_t)(rv_bus.clint.mtime - mt_before);
-                    if (us) {
-                        uint32_t t0 = timer_state.intr;
-                        uint32_t t1 = rv_bus.periph.timer1.intr;
-                        timer_tick(us);
-                        rp2350_timer1_tick(&rv_bus.periph, us);
-                        /* TIMER alarms have no CLINT line: bridge fresh
-                         * edges so SDK alarm-pool sleep (TIMER + WFI)
-                         * can wake the hart. */
-                        if ((timer_state.intr & ~t0) != 0)
-                            rv_clint_timer_fired(&rv_bus.clint, 0);
-                        if ((rv_bus.periph.timer1.intr & ~t1) != 0)
-                            rv_clint_timer_fired(&rv_bus.clint, 1);
+                if (total > rv_svc_prev_total)
+                    rv_svc_acc += (uint32_t)(total - rv_svc_prev_total);
+                rv_svc_prev_total = total;
+                /* Loop per 64-cycle quantum: a WFI fast-forward
+                 * chunk can jump >1M cycles in one iteration, and
+                 * collapsing that to a single usb_step() starves
+                 * the enumeration machine's poll-counted delays
+                 * (500 polls to leave BUS_RESET) by ~1000x.
+                 * Skip the loop entirely when USB is disabled
+                 * (usb_step() returns immediately when !EN). */
+                if (usb_state.main_ctrl & USB_MAIN_CTRL_EN) {
+                    uint32_t ticks = 0;
+                    while (rv_svc_acc >= 64) {
+                        rv_svc_acc -= 64;
+                        usb_step();
+                        ticks++;
+                    }
+                    if (ticks) {
+                        rv_usb_irq_bridge(&rv_bus);
+                        uart_tick_cycles(ticks);
+                    }
+                } else {
+                    uint32_t ticks = rv_svc_acc >> 6;
+                    if (ticks) {
+                        rv_svc_acc &= 63u;
+                        uart_tick_cycles(ticks);
                     }
                 }
             }
+            /* Tick CLINT + TIMER0/TIMER1 by the cycles hart0 actually
+             * executed since the last sync (also called inside
+             * rv_run_block on MSTATUS_MIE so timer polls stay accurate). */
+            rv_wasm_tick_timers(rv_cores[0].cycle_count);
+            (void)last_rv_cycles;
             rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[0]);
             if (ncores > 1 && !rv_cores[1].is_halted)
                 rv_clint_check_interrupts(&rv_bus.clint, &rv_cores[1]);
@@ -993,6 +1049,7 @@ int picoemu_step(int n_instructions) {
         return total;
     } else {
         int total = 0;
+        int arm_svc_prev_total = 0;
         uint32_t poll_ctr = 0;
         extern cpu_state_dual_t cores[2];
         while (total < n_instructions) {
@@ -1074,48 +1131,95 @@ int picoemu_step(int n_instructions) {
                 }
                 total += chunk_us * cpus;
             } else {
-                /* Bind once per 64-step chunk (native corepool
+                /* Bind once per 512-step chunk (native corepool
                  * pattern): cpu_step_core() copies the full register
-                 * file + VFP state per call — per-instruction binds
-                 * cost more than the JIT blocks save (measured: wasm
-                 * JIT 3.5x slower than interp with per-insn binds;
-                 * per-chunk binds recover most of it). Peripheral
-                 * ticks already batch at this granularity below. */
+                 * file + VFP state per call — 64-step binds still
+                 * burned ~20-30% of M33 active boot time. USB/UART
+                 * still service per 64-cycle quantum below. */
                 cpu_bind_context_t bctx;
+                int ran_c0 = 0;
                 if (!cores[0].is_wfi && cpu_bind_core_context(0, &bctx)) {
                     uint32_t sc0 = cpu.step_count;
                     int run = n_instructions - total;
-                    if (run > 64) run = 64;
-                    for (int k = 0; k < run && !cores[0].is_wfi; k++) {
-                        cpu_step();
-                        if (cpu.r[15] == 0xFFFFFFFF) break;
-                    }
-                    int adv = (int)(cpu.step_count - sc0);
-                    total += adv > 0 ? adv : run;
-                    cpu_unbind_core_context(0, &bctx);
-                } else {
-                    total++;
-                }
-                if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi) {
-                    cpu_bind_context_t bctx1;
-                    if (cpu_bind_core_context(1, &bctx1)) {
-                        int run1 = n_instructions - total;
-                        if (run1 > 64) run1 = 64;
-                        for (int k = 0; k < run1 && !cores[1].is_wfi; k++) {
+                    if (run > 512) run = 512;
+                    if (current_arch == ARCH_M33 && membus_rp2350_mode) {
+                        extern void cpu_run_m33_fast(int max_steps);
+                        cpu_run_m33_fast(run);
+                    } else {
+                        for (int k = 0; k < run && !cores[0].is_wfi; k++) {
                             cpu_step();
                             if (cpu.r[15] == 0xFFFFFFFF) break;
                         }
+                    }
+                    int adv = (int)(cpu.step_count - sc0);
+                    total += adv > 0 ? adv : run;
+                    ran_c0 = 1;
+                    cpu_unbind_core_context(0, &bctx);
+                }
+                int ran_c1 = 0;
+                if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi) {
+                    cpu_bind_context_t bctx1;
+                    if (cpu_bind_core_context(1, &bctx1)) {
+                        uint32_t sc1 = cpu.step_count;
+                        int run1 = n_instructions - total;
+                        if (run1 > 512) run1 = 512;
+                        if (current_arch == ARCH_M33 && membus_rp2350_mode) {
+                            extern void cpu_run_m33_fast(int max_steps);
+                            cpu_run_m33_fast(run1);
+                        } else {
+                            for (int k = 0; k < run1 && !cores[1].is_wfi; k++) {
+                                cpu_step();
+                                if (cpu.r[15] == 0xFFFFFFFF) break;
+                            }
+                        }
+                        /* When core0 is asleep in WFI, advance total by core1's
+                         * executed steps instead of 1 (fixed 512x stall and
+                         * spurious watchdog reboot in dual-core littleOS). */
+                        if (!ran_c0) {
+                            int adv1 = (int)(cpu.step_count - sc1);
+                            total += adv1 > 0 ? adv1 : run1;
+                        }
+                        ran_c1 = 1;
                         cpu_unbind_core_context(1, &bctx1);
                     }
+                }
+                if (!ran_c0 && !ran_c1) {
+                    total++;
                 }
             }
             /* PIO every iteration (W6300 PIO-QSPI bridge needs
              * per-step SM progression — batching starved DMA
-             * completion, measured eth6300 stuck). USB/UART batched. */
+             * completion, measured eth6300 stuck). USB/UART are
+             * serviced by an executed-cycle accumulator, not a
+             * `(total & 0x3F) == 0` alignment test: total advances
+             * in variable 64-step chunks and WFI fast-forward
+             * jumps, and can stay permanently misaligned, which
+             * wedged device-mode USB enumeration in WASM
+             * (MAIN_CTRL.EN set, SIE_STATUS never raised, no CDC
+             * output) while native per-cycle servicing worked. */
             pio_step();
-            if ((total & 0x3F) == 0) {
-                usb_step();
-                uart_tick();
+            {
+                if (total > arm_svc_prev_total)
+                    arm_svc_acc += (uint32_t)(total - arm_svc_prev_total);
+                arm_svc_prev_total = total;
+                /* Loop per 64-cycle quantum (see RV branch): one
+                 * call per WFI fast-forward chunk starved USB
+                 * enumeration's poll-counted delays ~1000x. */
+                if (usb_state.main_ctrl & USB_MAIN_CTRL_EN) {
+                    uint32_t ticks = 0;
+                    while (arm_svc_acc >= 64) {
+                        arm_svc_acc -= 64;
+                        usb_step();
+                        ticks++;
+                    }
+                    if (ticks) uart_tick_cycles(ticks);
+                } else {
+                    uint32_t ticks = arm_svc_acc >> 6;
+                    if (ticks) {
+                        arm_svc_acc &= 63u;
+                        uart_tick_cycles(ticks);
+                    }
+                }
             }
             if ((total & 0x3FF) == 0) {
                 feed_uart_rx();

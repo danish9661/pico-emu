@@ -204,14 +204,19 @@ static inline uint16_t cpu_fetch16_fast(uint32_t pc) {
 
 typedef struct {
     uint32_t pc;            /* Full PC (tag + index) */
-    uint16_t instr;         /* Raw 16-bit instruction */
-    thumb_handler_t handler; /* Decoded handler */
+    uint16_t instr;         /* Raw 16-bit instruction (upper half for Thumb-2) */
+    uint16_t instr2;        /* Lower halfword for 32-bit Thumb-2 */
+    uint8_t  is32;          /* 1 if 32-bit Thumb-2 cached */
+    uint8_t  cyc32;         /* Precomputed base cycles for Thumb-2 */
+    thumb_handler_t handler; /* Decoded handler (16-bit only) */
 } icache_entry_t;
 
 static icache_entry_t icache[ICACHE_SIZE];
 static int icache_enabled = 0;
 static uint64_t icache_hits = 0;
 static uint64_t icache_misses = 0;
+uint32_t icache_ram_lo = 0xFFFFFFFFu;
+uint32_t icache_ram_hi = 0;
 
 void icache_init(void) {
     for (int i = 0; i < ICACHE_SIZE; i++) {
@@ -219,6 +224,8 @@ void icache_init(void) {
     }
     icache_hits = 0;
     icache_misses = 0;
+    icache_ram_lo = 0xFFFFFFFFu;
+    icache_ram_hi = 0;
     icache_enabled = 1;
 }
 
@@ -232,14 +239,21 @@ int icache_is_enabled(void) {
 
 void icache_invalidate_addr(uint32_t addr) {
     if (!icache_enabled) return;
-    uint32_t idx = (addr >> 1) & ICACHE_MASK;
-    icache[idx].pc = ICACHE_TAG_EMPTY;
-    /* Also invalidate the adjacent entry (instruction could straddle) */
-    icache[(idx + 1) & ICACHE_MASK].pc = ICACHE_TAG_EMPTY;
+    if (__builtin_expect(addr < icache_ram_lo || addr > icache_ram_hi + 2u, 1)) return;
+    /* Only clear entries whose tag actually matches the written address
+     * (RAM data writes must NOT alias-evict hot flash code at the same
+     * direct-mapped cache index — e.g. littleos_pico2 memset). */
+    uint32_t a = addr & ~1u;
+    uint32_t idx = (a >> 1) & ICACHE_MASK;
+    if (icache[idx].pc == a) icache[idx].pc = ICACHE_TAG_EMPTY;
+    uint32_t prev = (idx - 1u) & ICACHE_MASK;
+    if (icache[prev].pc == a - 2u && icache[prev].is32)
+        icache[prev].pc = ICACHE_TAG_EMPTY;
 }
 
 void icache_invalidate_range(uint32_t addr, uint32_t size) {
     if (!icache_enabled) return;
+    if (__builtin_expect(addr + size < icache_ram_lo || addr > icache_ram_hi + 2u, 1)) return;
     for (uint32_t a = addr; a < addr + size; a += 2) {
         uint32_t idx = (a >> 1) & ICACHE_MASK;
         icache[idx].pc = ICACHE_TAG_EMPTY;
@@ -250,6 +264,8 @@ void icache_invalidate_all(void) {
     for (int i = 0; i < ICACHE_SIZE; i++) {
         icache[i].pc = ICACHE_TAG_EMPTY;
     }
+    icache_ram_lo = 0xFFFFFFFFu;
+    icache_ram_hi = 0;
 }
 
 /* ========================================================================
@@ -2526,15 +2542,21 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
             timing_config.cycle_accumulator = acc;
         }
     }
-    /* SysTick counts in CPU cycles, not microseconds (per-core on real RP2040) */
-    systick_tick(cycles);
+    /* SysTick counts in CPU cycles, not microseconds (per-core on real RP2040).
+     * Guard the cross-TU calls with their fast-idle flags so inactive
+     * SysTick/DMA do not cost 3 function calls per instruction in WASM. */
+    if (systick_states[owner_core].csr & 1u)
+        systick_tick(cycles);
     /* SIO divider compute window counts executing-core cycles. */
     sio_advance_cycles(owner_core, cycles);
     /* Paced DMA (HSTX / DMA-timer TREQ channels) advances one beat per
      * DREQ pulse earned over these cycles; no-op when none are armed. */
-    dma_service_cycles(cycles);
+    if (__builtin_expect(dma_state.paced_mask, 0))
+        dma_service_cycles(cycles);
     /* Aged deferred DREQ-paced chain hops (synchronous partners). */
-    dma_deferred_step(cycles);
+    extern uint32_t dma_deferred_chain_mask;
+    if (__builtin_expect(dma_deferred_chain_mask, 0))
+        dma_deferred_step(cycles);
 }
 
 /* ========================================================================
@@ -2791,6 +2813,9 @@ pc_valid:
     /* Instruction fetch (with cache for 16-bit Thumb) */
     uint16_t instr;
     thumb_handler_t cached_handler = NULL;
+    uint16_t cached_instr2 = 0;
+    uint8_t  cached_is32 = 0;
+    uint8_t  cached_cyc32 = 0;
 
     if (icache_enabled) {
         uint32_t idx = (pc >> 1) & ICACHE_MASK;
@@ -2798,6 +2823,9 @@ pc_valid:
         if (entry->pc == pc) {
             instr = entry->instr;
             cached_handler = entry->handler;
+            cached_instr2 = entry->instr2;
+            cached_is32 = entry->is32;
+            cached_cyc32 = entry->cyc32;
             icache_hits++;
         } else {
             instr = cpu_fetch16_fast(pc);
@@ -2839,9 +2867,85 @@ pc_valid:
     /* 32-bit instructions: top 5 bits = 11101/11110/11111 */
     uint8_t top5 = instr >> 11;
     if (top5 >= 0x1D) {  /* 0xE800+ is a 32-bit instruction */
-        uint16_t instr2 = cpu_fetch16_fast(pc + 2);
+        uint16_t instr2;
+        uint32_t base_cyc32;
+        if (cached_is32) {
+            instr2 = cached_instr2;
+            base_cyc32 = cached_cyc32;
+        } else {
+            instr2 = cpu_fetch16_fast(pc + 2);
+            base_cyc32 = timing_instruction_cycles_32(instr, instr2);
+            if (icache_enabled && pc >= FLASH_BASE && pc < FLASH_BASE + qdev_flash_window_size()) {
+                uint32_t idx = (pc >> 1) & ICACHE_MASK;
+                icache[idx].pc = pc;
+                icache[idx].instr = instr;
+                icache[idx].instr2 = instr2;
+                icache[idx].is32 = 1;
+                icache[idx].cyc32 = (uint8_t)base_cyc32;
+                icache[idx].handler = NULL;
+            }
+        }
         pc_updated = 0;
         rcp_delay_cycles = 0; /* sampled by t32_rcp for delayed forms */
+
+        /* Fused 16-byte STRD fill loop (newlib/GCC memset/bzero on M33):
+         *   +0: strd rA, rB, [rP, #0]    (e9c<rP> <rA><rB>00)
+         *   +4: strd rC, rD, [rP, #8]    (e9c<rP> <rC><rD>02)
+         *   +8: adds rP, #16             (3<rP>10)
+         *   +A: cmp  rP, rE              (45<rE_hi><rE_lo><rP>)
+         *   +C: bne  +0                  (d1f8)
+         * Exact cycle/step/NZCV accounting; capped per call for IRQ responsiveness. */
+        if (__builtin_expect((instr & 0xFFF8u) == 0xE9C0u && (instr2 & 0x00FFu) == 0x00u &&
+                             !in_it_block && !cpu.debug_enabled && !etm_trace_active &&
+                             !dwt_itm_any_armed && !trace_enabled && !coverage_enabled &&
+                             !hotspots_enabled && !profile_enabled && !stack_check_enabled &&
+                             (!membus_rp2350_mode || !cpu.is_nonsecure), 0)) {
+            uint32_t rp = instr & 7u;
+            uint32_t u1 = cpu_fetch16_fast(pc + 4);
+            uint32_t l1 = cpu_fetch16_fast(pc + 6);
+            uint32_t i2 = cpu_fetch16_fast(pc + 8);
+            uint32_t i3 = cpu_fetch16_fast(pc + 10);
+            uint32_t i4 = cpu_fetch16_fast(pc + 12);
+            if (u1 == instr && (l1 & 0x00FFu) == 0x02u &&
+                i2 == (0x3010u | (rp << 8)) &&
+                (i3 & 0xFF07u) == (0x4500u | rp) &&
+                i4 == 0xD1F8u) {
+                uint32_t ra = (instr2 >> 12) & 0xFu, rb = (instr2 >> 8) & 0xFu;
+                uint32_t rc = (l1 >> 12) & 0xFu, rd = (l1 >> 8) & 0xFu;
+                uint32_t re = (i3 >> 3) & 0xFu;
+                uint32_t ptr = cpu.r[rp], end = cpu.r[re];
+                uint8_t *ram_base_ptr = (membus_rp2350_mode && rp2350_sram_ptr) ? rp2350_sram_ptr : cpu.ram;
+                uint32_t ram_sz = (membus_rp2350_mode && rp2350_sram_ptr) ? (520u * 1024u) : RAM_SIZE;
+                if (re != rp && ra != rp && rb != rp && rc != rp && rd != rp &&
+                    !(ptr & 3u) && end > ptr && ((end - ptr) & 15u) == 0 &&
+                    ptr >= RAM_BASE && end <= RAM_BASE + ram_sz) {
+                    uint32_t iters = (end - ptr) >> 4;
+                    if (iters > 4096u) iters = 4096u;
+                    uint32_t va = cpu.r[ra], vb = cpu.r[rb], vc = cpu.r[rc], vd = cpu.r[rd];
+                    uint32_t *dst = (uint32_t *)(ram_base_ptr + (ptr - RAM_BASE));
+                    for (uint32_t q = 0; q < iters; q++) {
+                        dst[0] = va; dst[1] = vb; dst[2] = vc; dst[3] = vd;
+                        dst += 4;
+                    }
+                    uint32_t nptr = ptr + (iters << 4);
+                    cpu.r[rp] = nptr;
+                    /* Update NZCV for final `cmp rP, rE` */
+                    uint32_t res = nptr - end;
+                    uint32_t nzcv = 0;
+                    if (res & 0x80000000u) nzcv |= 0x80000000u;
+                    if (res == 0)          nzcv |= 0x40000000u;
+                    if (nptr >= end)       nzcv |= 0x20000000u;
+                    if (((nptr ^ end) & (nptr ^ res)) & 0x80000000u) nzcv |= 0x10000000u;
+                    cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | nzcv;
+                    cpu.r[15] = (nptr == end) ? (pc + 14u) : pc;
+                    cpu.step_count += iters * 5u - 1u;
+                    /* 2x STRD + ADDS + CMP + taken/not-taken BNE */
+                    uint32_t c_iter = base_cyc32 + base_cyc32 + 1u + 1u + 2u;
+                    timing_tick(iters * c_iter);
+                    return;
+                }
+            }
+        }
         /* DWT->ITM PC sampling point (membus entry hooks read
          * cpu.r[15]): hold r[15] at the executing instruction for
          * the handler's duration (already true on the interpreter
@@ -2863,7 +2967,7 @@ pc_valid:
         }
         if (__builtin_expect(trace_enabled, 0))     trace_record(pc, instr, 0);
         {
-            uint32_t cyc32 = timing_instruction_cycles_32(instr, instr2) + rcp_delay_cycles;
+            uint32_t cyc32 = base_cyc32 + rcp_delay_cycles;
             if (__builtin_expect(etm_trace_active, 0) && etm_exc_seq == etm_exc0)
                 etm_observe_retire(get_active_core(), pc, cpu.r[15], cyc32,
                                    instr, 1, instr2, 0);
@@ -2894,7 +2998,12 @@ pc_valid:
             uint32_t idx = (pc >> 1) & ICACHE_MASK;
             icache[idx].pc = pc;
             icache[idx].instr = instr;
+            icache[idx].is32 = 0;
             icache[idx].handler = handler;
+            if (__builtin_expect(pc >= RAM_BASE && pc < RAM_BASE + 520u * 1024u, 0)) {
+                if (pc < icache_ram_lo) icache_ram_lo = pc;
+                if (pc > icache_ram_hi) icache_ram_hi = pc;
+            }
         }
     }
     handler(instr);
@@ -2933,6 +3042,553 @@ pc_valid:
 }
 
 /* ========================================================================
+ * Fast M33 Inline-Dispatch Run Loop (WASM hot path)
+ *
+ * Eliminates per-instruction cpu_step() entry/exit, indirect dispatch
+ * table calls (call_indirect in WASM), per-insn NVIC/TZ/ETM checks, and
+ * per-insn timing_tick() calls for straight-line M33 Thumb code while
+ * falling back to cpu_step()/thumb32_step() for IT blocks, peripherals,
+ * exceptions, and less-frequent opcodes.
+ * ======================================================================== */
+
+static inline void m33_set_nzcv_sub(uint32_t a, uint32_t b) {
+    uint32_t res = a - b;
+    uint32_t nzcv = (res & 0x80000000u)
+                  | (res == 0u ? 0x40000000u : 0u)
+                  | (a >= b ? 0x20000000u : 0u)
+                  | ((((a ^ b) & (a ^ res)) & 0x80000000u) ? 0x10000000u : 0u);
+    cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | nzcv;
+}
+
+static inline void m33_set_nzcv_add(uint32_t a, uint32_t b, uint32_t res) {
+    uint32_t nzcv = (res & 0x80000000u)
+                  | (res == 0u ? 0x40000000u : 0u)
+                  | (res < a ? 0x20000000u : 0u)
+                  | (((~(a ^ b) & (a ^ res)) & 0x80000000u) ? 0x10000000u : 0u);
+    cpu.xpsr = (cpu.xpsr & ~0xF0000000u) | nzcv;
+}
+
+static inline void m33_set_nz(uint32_t res) {
+    uint32_t nz = (res & 0x80000000u) | (res == 0u ? 0x40000000u : 0u);
+    cpu.xpsr = (cpu.xpsr & ~0xC0000000u) | nz;
+}
+
+static inline int m33_cond_pass(uint32_t cond, uint32_t xpsr) {
+    int n = (int)((xpsr >> 31) & 1u);
+    int z = (int)((xpsr >> 30) & 1u);
+    int c = (int)((xpsr >> 29) & 1u);
+    int v = (int)((xpsr >> 28) & 1u);
+    switch (cond & 0xFu) {
+        case 0:  return z;
+        case 1:  return !z;
+        case 2:  return c;
+        case 3:  return !c;
+        case 4:  return n;
+        case 5:  return !n;
+        case 6:  return v;
+        case 7:  return !v;
+        case 8:  return c && !z;
+        case 9:  return !c || z;
+        case 10: return n == v;
+        case 11: return n != v;
+        case 12: return !z && (n == v);
+        case 13: return z || (n != v);
+        default: return 1;
+    }
+}
+
+__attribute__((hot)) void cpu_run_m33_fast(int max_steps) {
+    extern uint32_t arm_excl_any_valid;
+    /* Fall back cleanly if any instrumentation, TZ non-secure, or debug active. */
+    if (__builtin_expect(!membus_rp2350_mode || !rp2350_sram_ptr ||
+                         cpu.is_nonsecure || cpu.debug_enabled ||
+                         emulator_expect_bkpt_hit || etm_trace_active ||
+                         dwt_itm_any_armed || trace_enabled || coverage_enabled ||
+                         hotspots_enabled || profile_enabled ||
+                         stack_check_enabled || capstone_check_enabled, 0)) {
+        for (int k = 0; k < max_steps && !cores[0].is_wfi && cpu.r[15] != 0xFFFFFFFFu; k++)
+            cpu_step();
+        return;
+    }
+
+    const int ac = get_active_core();
+    uint8_t *ram = rp2350_sram_ptr;
+    const uint32_t ram_sz = 520u * 1024u;
+    const uint32_t flash_sz = qdev_flash_window_size();
+    uint32_t cyc_acc = 0;
+    uint32_t pc = cpu.r[15];
+    nvic_state_t *ns = &nvic_states[ac];
+
+    for (int k = 0; k < max_steps; k++) {
+        if (__builtin_expect(cores[ac].is_wfi || pc == 0xFFFFFFFFu ||
+                             emulator_expect_bkpt_hit || cpu.is_nonsecure, 0)) {
+            break;
+        }
+        /* Check pending IRQ / NMI / timing periodically (every >=64 cycles). */
+        if (__builtin_expect(cyc_acc >= 64u, 0)) {
+            timing_tick(cyc_acc);
+            cyc_acc = 0;
+            if (__builtin_expect(rcp_nmi_pending[ac] ||
+                                 (!cpu.primask && !cpu.faultmask &&
+                                  ((ns->pending[0] & ns->enable[0]) |
+                                   (ns->pending[1] & ns->enable[1]) |
+                                   systick_states[ac].pending |
+                                   ns->pendsv_pending)), 0)) {
+                cpu.r[15] = pc;
+                cpu_step();
+                pc = cpu.r[15];
+                continue;
+            }
+        }
+        /* IT blocks go through full cpu_step() once flushed. */
+        if (__builtin_expect(cpu.it_len != 0, 0)) {
+            if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+            cpu.r[15] = pc;
+            cpu_step();
+            pc = cpu.r[15];
+            continue;
+        }
+
+        uint16_t instr;
+        int in_flash = (pc - FLASH_BASE < flash_sz);
+        if (__builtin_expect(in_flash, 1)) {
+            memcpy(&instr, &cpu.flash[pc - FLASH_BASE], 2);
+        } else if (pc - RAM_BASE < ram_sz - 1u) {
+            memcpy(&instr, &ram[pc - RAM_BASE], 2);
+        } else {
+            if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+            cpu.r[15] = pc;
+            cpu_step();
+            pc = cpu.r[15];
+            continue;
+        }
+        uint32_t top5 = instr >> 11;
+
+        /* 32-bit Thumb-2 instruction fast paths */
+        if (top5 >= 0x1Du) {
+            uint16_t instr2;
+            if (__builtin_expect(in_flash && (pc + 2u - FLASH_BASE < flash_sz), 1)) {
+                memcpy(&instr2, &cpu.flash[pc + 2u - FLASH_BASE], 2);
+            } else if (pc + 2u - RAM_BASE < ram_sz - 1u) {
+                memcpy(&instr2, &ram[pc + 2u - RAM_BASE], 2);
+            } else {
+                if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+                cpu.r[15] = pc;
+                cpu_step();
+                pc = cpu.r[15];
+                continue;
+            }
+            /* TST.W Rn, #imm8 (i=0, imm3=0): 1111 0000 0001 <rn> | 0000 1111 <imm8> */
+            if ((instr & 0xFFF0u) == 0xF010u && (instr2 & 0xFF00u) == 0x0F00u) {
+                uint32_t rn = instr & 0xFu;
+                if (rn != 15u) {
+                    m33_set_nz(cpu.r[rn] & (instr2 & 0xFFu));
+                    cpu.step_count++;
+                    pc += 4u; cyc_acc += 1u;
+                    continue;
+                }
+            }
+            /* MOV.W Rd, #imm8 (i=0, imm3=0): 1111 0000 0100 1111 | 0000 <rd> <imm8> */
+            if (instr == 0xF04Fu && (instr2 & 0xF000u) == 0x0000u) {
+                uint32_t rd = (instr2 >> 8) & 0xFu;
+                if (rd != 15u && rd != 13u) {
+                    cpu.r[rd] = instr2 & 0xFFu;
+                    cpu.step_count++;
+                    pc += 4u; cyc_acc += 1u;
+                    continue;
+                }
+            }
+            /* ADD.W Rd, Rn, Rm (no shift, S=0): 1110 1011 0000 <rn> | 0000 <rd> 0000 <rm> */
+            if ((instr & 0xFFF0u) == 0xEB00u && (instr2 & 0xF0F0u) == 0x0000u) {
+                uint32_t rn = instr & 0xFu, rd = (instr2 >> 8) & 0xFu, rm = instr2 & 0xFu;
+                if (rd != 15u && rn != 15u && rm != 15u) {
+                    cpu.r[rd] = cpu.r[rn] + cpu.r[rm];
+                    cpu.step_count++;
+                    pc += 4u; cyc_acc += 1u;
+                    continue;
+                }
+            }
+            /* STRB.W Rt, [Rn, #imm12]: 1111 1000 1000 <rn> | <rt> <imm12> */
+            if ((instr & 0xFFF0u) == 0xF880u) {
+                uint32_t rn = instr & 0xFu, rt = (instr2 >> 12) & 0xFu;
+                if (rn != 15u && rt != 15u) {
+                    uint32_t addr = cpu.r[rn] + (instr2 & 0xFFFu);
+                    if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                        if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                        ram[addr - RAM_BASE] = (uint8_t)cpu.r[rt];
+                        if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                            icache_invalidate_addr(addr);
+                        cpu.step_count++;
+                        pc += 4u; cyc_acc += 2u;
+                        continue;
+                    }
+                }
+            }
+            /* LDRB.W Rt, [Rn, #imm12]: 1111 1000 1001 <rn> | <rt> <imm12> */
+            if ((instr & 0xFFF0u) == 0xF890u) {
+                uint32_t rn = instr & 0xFu, rt = (instr2 >> 12) & 0xFu;
+                if (rn != 15u && rt != 15u) {
+                    uint32_t addr = cpu.r[rn] + (instr2 & 0xFFFu);
+                    if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                        cpu.r[rt] = ram[addr - RAM_BASE];
+                        cpu.step_count++;
+                        pc += 4u; cyc_acc += 2u;
+                        continue;
+                    }
+                }
+            }
+            /* STR.W Rt, [Rn, #imm12]: 1111 1000 1100 <rn> | <rt> <imm12> */
+            if ((instr & 0xFFF0u) == 0xF8C0u) {
+                uint32_t rn = instr & 0xFu, rt = (instr2 >> 12) & 0xFu;
+                if (rn != 15u && rt != 15u) {
+                    uint32_t addr = cpu.r[rn] + (instr2 & 0xFFFu);
+                    if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                        if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                        uint32_t v = cpu.r[rt];
+                        memcpy(&ram[addr - RAM_BASE], &v, 4);
+                        if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                            icache_invalidate_addr(addr);
+                        cpu.step_count++;
+                        pc += 4u; cyc_acc += 2u;
+                        continue;
+                    }
+                }
+            }
+            /* LDR.W Rt, [Rn, #imm12]: 1111 1000 1101 <rn> | <rt> <imm12> */
+            if ((instr & 0xFFF0u) == 0xF8D0u) {
+                uint32_t rn = instr & 0xFu, rt = (instr2 >> 12) & 0xFu;
+                if (rn != 15u && rt != 15u) {
+                    uint32_t addr = cpu.r[rn] + (instr2 & 0xFFFu);
+                    if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                        uint32_t v;
+                        memcpy(&v, &ram[addr - RAM_BASE], 4);
+                        cpu.r[rt] = v;
+                        cpu.step_count++;
+                        pc += 4u; cyc_acc += 2u;
+                        continue;
+                    }
+                }
+            }
+            if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+            cpu.r[15] = pc;
+            cpu_step();
+            pc = cpu.r[15];
+            continue;
+        }
+
+        cpu.step_count++;
+        uint32_t top8 = instr >> 8;
+
+        /* Hot 16-bit Thumb fast paths (zero call_indirect, inline SRAM). */
+        switch (top8) {
+            /* LSLS Rd, Rm, #imm5 (0x00..0x07) */
+            case 0x00: case 0x01: case 0x02: case 0x03:
+            case 0x04: case 0x05: case 0x06: case 0x07: {
+                uint32_t imm5 = (instr >> 6) & 0x1Fu;
+                uint32_t val = cpu.r[(instr >> 3) & 7u];
+                uint32_t res = val << imm5;
+                cpu.r[instr & 7u] = res;
+                uint32_t cflag = imm5 ? ((val >> (32u - imm5)) & 1u) << 29 : (cpu.xpsr & 0x20000000u);
+                cpu.xpsr = (cpu.xpsr & ~0xE0000000u) | (res & 0x80000000u) | (res == 0u ? 0x40000000u : 0u) | cflag;
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* LSRS Rd, Rm, #imm5 (0x08..0x0F) */
+            case 0x08: case 0x09: case 0x0A: case 0x0B:
+            case 0x0C: case 0x0D: case 0x0E: case 0x0F: {
+                uint32_t imm5 = (instr >> 6) & 0x1Fu;
+                uint32_t val = cpu.r[(instr >> 3) & 7u];
+                uint32_t res = imm5 ? (val >> imm5) : 0u;
+                uint32_t cflag = imm5 ? ((val >> (imm5 - 1u)) & 1u) << 29 : ((val >> 31) << 29);
+                cpu.r[instr & 7u] = res;
+                cpu.xpsr = (cpu.xpsr & ~0xE0000000u) | (res & 0x80000000u) | (res == 0u ? 0x40000000u : 0u) | cflag;
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* ADDS/SUBS Rd, Rn, Rm/imm3 (0x18..0x1F) */
+            case 0x18: case 0x19: case 0x1C: case 0x1D: {
+                uint32_t a = cpu.r[(instr >> 3) & 7u];
+                uint32_t b = (top8 & 4u) ? ((instr >> 6) & 7u) : cpu.r[(instr >> 6) & 7u];
+                uint32_t res = a + b;
+                cpu.r[instr & 7u] = res;
+                m33_set_nzcv_add(a, b, res);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            case 0x1A: case 0x1B: case 0x1E: case 0x1F: {
+                uint32_t a = cpu.r[(instr >> 3) & 7u];
+                uint32_t b = (top8 & 4u) ? ((instr >> 6) & 7u) : cpu.r[(instr >> 6) & 7u];
+                cpu.r[instr & 7u] = a - b;
+                m33_set_nzcv_sub(a, b);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* MOVS Rd, #imm8 (0x20..0x27) */
+            case 0x20: case 0x21: case 0x22: case 0x23:
+            case 0x24: case 0x25: case 0x26: case 0x27: {
+                uint32_t rd = (instr >> 8) & 7u;
+                uint32_t imm = instr & 0xFFu;
+                cpu.r[rd] = imm;
+                m33_set_nz(imm);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* CMP Rn, #imm8 (0x28..0x2F) */
+            case 0x28: case 0x29: case 0x2A: case 0x2B:
+            case 0x2C: case 0x2D: case 0x2E: case 0x2F: {
+                uint32_t rn = (instr >> 8) & 7u;
+                m33_set_nzcv_sub(cpu.r[rn], instr & 0xFFu);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* ADDS Rd, #imm8 (0x30..0x37) */
+            case 0x30: case 0x31: case 0x32: case 0x33:
+            case 0x34: case 0x35: case 0x36: case 0x37: {
+                uint32_t rd = (instr >> 8) & 7u;
+                uint32_t a = cpu.r[rd], b = instr & 0xFFu;
+                uint32_t res = a + b;
+                cpu.r[rd] = res;
+                m33_set_nzcv_add(a, b, res);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* SUBS Rd, #imm8 (0x38..0x3F) */
+            case 0x38: case 0x39: case 0x3A: case 0x3B:
+            case 0x3C: case 0x3D: case 0x3E: case 0x3F: {
+                uint32_t rd = (instr >> 8) & 7u;
+                uint32_t a = cpu.r[rd], b = instr & 0xFFu;
+                uint32_t res = a - b;
+                cpu.r[rd] = res;
+                m33_set_nzcv_sub(a, b);
+                pc += 2u; cyc_acc += 1u;
+                continue;
+            }
+            /* ADD Rd, Rm (high/low, no flags, 0x44) */
+            case 0x44: {
+                uint32_t rd = (instr & 7u) | ((instr >> 4) & 8u);
+                uint32_t rm = (instr >> 3) & 0xFu;
+                if (rd != 15u && rm != 15u) {
+                    cpu.r[rd] += cpu.r[rm];
+                    pc += 2u; cyc_acc += 1u;
+                    continue;
+                }
+                break;
+            }
+            /* MOV Rd, Rm (high/low, no flags, 0x46) */
+            case 0x46: {
+                uint32_t rd = (instr & 7u) | ((instr >> 4) & 8u);
+                uint32_t rm = (instr >> 3) & 0xFu;
+                if (rd != 15u && rm != 15u) {
+                    cpu.r[rd] = cpu.r[rm];
+                    pc += 2u; cyc_acc += 1u;
+                    continue;
+                }
+                break;
+            }
+            /* CMP Rn, Rm (0x4280..0x42BF) */
+            case 0x42: {
+                if ((instr & 0xC0u) == 0x80u) {
+                    uint32_t rn = instr & 7u;
+                    uint32_t rm = (instr >> 3) & 7u;
+                    m33_set_nzcv_sub(cpu.r[rn], cpu.r[rm]);
+                    pc += 2u; cyc_acc += 1u;
+                    continue;
+                }
+                break;
+            }
+            /* BX Rm (0x4700..0x477F) — fast path for BX LR (0x4770) */
+            case 0x47: {
+                if (instr == 0x4770u) {
+                    pc = cpu.r[14] & ~1u;
+                    cyc_acc += 3u;
+                    continue;
+                }
+                break;
+            }
+            /* LDR Rd, [PC, #imm8*4] (0x48..0x4F) */
+            case 0x48: case 0x49: case 0x4A: case 0x4B:
+            case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
+                uint32_t rd = (instr >> 8) & 7u;
+                uint32_t addr = ((pc + 4u) & ~3u) + ((instr & 0xFFu) << 2);
+                if (addr - FLASH_BASE < flash_sz - 3u) {
+                    uint32_t v;
+                    memcpy(&v, &cpu.flash[addr - FLASH_BASE], 4);
+                    cpu.r[rd] = v;
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* STRB Rd, [Rn, Rm] (0x54..0x55) */
+            case 0x54: case 0x55: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + cpu.r[(instr >> 6) & 7u];
+                if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                    if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                    ram[addr - RAM_BASE] = (uint8_t)cpu.r[instr & 7u];
+                    if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                        icache_invalidate_addr(addr);
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* LDRB Rd, [Rn, Rm] (0x5C..0x5D) */
+            case 0x5C: case 0x5D: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + cpu.r[(instr >> 6) & 7u];
+                if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                    cpu.r[instr & 7u] = ram[addr - RAM_BASE];
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* STR Rd, [Rn, #imm5*4] (0x60..0x67) */
+            case 0x60: case 0x61: case 0x62: case 0x63:
+            case 0x64: case 0x65: case 0x66: case 0x67: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + (((instr >> 6) & 0x1Fu) << 2);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                    if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                    uint32_t v = cpu.r[instr & 7u];
+                    memcpy(&ram[addr - RAM_BASE], &v, 4);
+                    if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                        icache_invalidate_addr(addr);
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* LDR Rd, [Rn, #imm5*4] (0x68..0x6F) */
+            case 0x68: case 0x69: case 0x6A: case 0x6B:
+            case 0x6C: case 0x6D: case 0x6E: case 0x6F: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + (((instr >> 6) & 0x1Fu) << 2);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                    uint32_t v;
+                    memcpy(&v, &ram[addr - RAM_BASE], 4);
+                    cpu.r[instr & 7u] = v;
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                if (addr == 0x400B0024u || addr == 0x400B0028u) {
+                    if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+                    uint64_t t = timer_state.time_us;
+                    cpu.r[instr & 7u] = (addr == 0x400B0028u) ? (uint32_t)t : (uint32_t)(t >> 32);
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* STRB Rd, [Rn, #imm5] (0x70..0x77) */
+            case 0x70: case 0x71: case 0x72: case 0x73:
+            case 0x74: case 0x75: case 0x76: case 0x77: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + ((instr >> 6) & 0x1Fu);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                    if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                    ram[addr - RAM_BASE] = (uint8_t)cpu.r[instr & 7u];
+                    if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                        icache_invalidate_addr(addr);
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* LDRB Rd, [Rn, #imm5] (0x78..0x7F) */
+            case 0x78: case 0x79: case 0x7A: case 0x7B:
+            case 0x7C: case 0x7D: case 0x7E: case 0x7F: {
+                uint32_t addr = cpu.r[(instr >> 3) & 7u] + ((instr >> 6) & 0x1Fu);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                    cpu.r[instr & 7u] = ram[addr - RAM_BASE];
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* STR Rd, [SP, #imm8*4] (0x90..0x97) */
+            case 0x90: case 0x91: case 0x92: case 0x93:
+            case 0x94: case 0x95: case 0x96: case 0x97: {
+                uint32_t addr = cpu.r[13] + ((instr & 0xFFu) << 2);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                    if (__builtin_expect(arm_excl_any_valid, 0)) arm_excl_observe_store(ac, addr);
+                    uint32_t v = cpu.r[(instr >> 8) & 7u];
+                    memcpy(&ram[addr - RAM_BASE], &v, 4);
+                    if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+                        icache_invalidate_addr(addr);
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* LDR Rd, [SP, #imm8*4] (0x98..0x9F) */
+            case 0x98: case 0x99: case 0x9A: case 0x9B:
+            case 0x9C: case 0x9D: case 0x9E: case 0x9F: {
+                uint32_t addr = cpu.r[13] + ((instr & 0xFFu) << 2);
+                if (__builtin_expect(addr - RAM_BASE < ram_sz - 3u && !(addr & 3u), 1)) {
+                    uint32_t v;
+                    memcpy(&v, &ram[addr - RAM_BASE], 4);
+                    cpu.r[(instr >> 8) & 7u] = v;
+                    pc += 2u; cyc_acc += 2u;
+                    continue;
+                }
+                break;
+            }
+            /* ITE <cond> + 2x LDRB Rd, [Rn, #imm5] (e.g. bf0c 7a86 7a46) */
+            case 0xBF: {
+                if ((instr & 0x0Fu) == 0x0Cu && in_flash && (pc + 6u - FLASH_BASE <= flash_sz)) {
+                    uint16_t h1, h2;
+                    memcpy(&h1, &cpu.flash[pc + 2u - FLASH_BASE], 2);
+                    memcpy(&h2, &cpu.flash[pc + 4u - FLASH_BASE], 2);
+                    if ((h1 & 0xF800u) == 0x7800u && (h2 & 0xF800u) == 0x7800u) {
+                        uint16_t sel = m33_cond_pass((instr >> 4) & 0xFu, cpu.xpsr) ? h1 : h2;
+                        uint32_t addr = cpu.r[(sel >> 3) & 7u] + ((sel >> 6) & 0x1Fu);
+                        if (__builtin_expect(addr - RAM_BASE < ram_sz, 1)) {
+                            cpu.r[sel & 7u] = ram[addr - RAM_BASE];
+                            cpu.step_count += 2u;
+                            pc += 6u; cyc_acc += 3u;
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+            /* B<cond> (0xD0..0xDD) */
+            case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+            case 0xD4: case 0xD5: case 0xD6: case 0xD7:
+            case 0xD8: case 0xD9: case 0xDA: case 0xDB:
+            case 0xDC: case 0xDD: {
+                if (m33_cond_pass(top8, cpu.xpsr)) {
+                    int32_t off = (int32_t)(int8_t)(instr & 0xFFu) << 1;
+                    pc = pc + 4u + (uint32_t)off;
+                    cyc_acc += 3u;
+                } else {
+                    pc += 2u;
+                    cyc_acc += 1u;
+                }
+                continue;
+            }
+            /* B (0xE0..0xE7) */
+            case 0xE0: case 0xE1: case 0xE2: case 0xE3:
+            case 0xE4: case 0xE5: case 0xE6: case 0xE7: {
+                int32_t off = (int32_t)((instr & 0x7FFu) << 21) >> 20;
+                pc = pc + 4u + (uint32_t)off;
+                cyc_acc += 3u;
+                continue;
+            }
+            default:
+                break;
+        }
+
+        /* Fallback: execute via existing dispatch_table with flushed timing. */
+        if (cyc_acc) { timing_tick(cyc_acc); cyc_acc = 0; }
+        cpu.step_count--; /* cpu_step() will increment it */
+        cpu.r[15] = pc;
+        cpu_step();
+        pc = cpu.r[15];
+    }
+
+    if (cyc_acc) timing_tick(cyc_acc);
+    cpu.r[15] = pc;
+}
+
+/* ========================================================================
  * Dual-Core Initialization
  * ======================================================================== */
 
@@ -2956,11 +3612,17 @@ int cpu_active_core_id = CORE0;
  * the reserved address clears it. */
 static uint32_t arm_excl_addr[NUM_CORES] = {0, 0};
 static uint8_t arm_excl_valid[NUM_CORES] = {0, 0};
+uint32_t arm_excl_any_valid = 0;
+
+static inline void arm_excl_refresh_any(void) {
+    arm_excl_any_valid = (uint32_t)(arm_excl_valid[0] | arm_excl_valid[1]);
+}
 
 void arm_excl_set(int core, uint32_t addr) {
     if (core < 0 || core >= NUM_CORES) return;
     arm_excl_addr[core] = addr;
     arm_excl_valid[core] = 1;
+    arm_excl_any_valid = 1;
 }
 
 /* Attempt an exclusive store: 1 = success (stored), 0 = failed (no store).
@@ -2978,21 +3640,27 @@ int arm_excl_store(int core, uint32_t addr) {
             if (c != core && arm_excl_valid[c] && arm_excl_addr[c] == addr)
                 arm_excl_valid[c] = 0;
         }
+        arm_excl_refresh_any();
         return 1;
     }
     return 0;
 }
 
 void arm_excl_clear(int core) {
-    if (core >= 0 && core < NUM_CORES) arm_excl_valid[core] = 0;
+    if (core >= 0 && core < NUM_CORES) {
+        arm_excl_valid[core] = 0;
+        arm_excl_refresh_any();
+    }
 }
 
 /* A store by `core` to `addr` clears the OTHER core's reservation. */
 void arm_excl_observe_store(int core, uint32_t addr) {
+    if (__builtin_expect(!arm_excl_any_valid, 1)) return;
     for (int c = 0; c < NUM_CORES; c++) {
         if (c != core && arm_excl_valid[c] && arm_excl_addr[c] == addr)
             arm_excl_valid[c] = 0;
     }
+    arm_excl_refresh_any();
 }
 
 void set_active_core(int core_id) {

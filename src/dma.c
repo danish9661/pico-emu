@@ -67,7 +67,7 @@ static uint32_t dma_global_offset_rp2350(uint32_t offset) {
  * HSTX watchdog loop).  Defer until the handler's reprogramming
  * lands (next DMA access flushes ready hops) or a bounded cycle
  * age elapses via dma_deferred_step() from timing_tick. */
-static uint32_t dma_deferred_chain_mask;
+uint32_t dma_deferred_chain_mask;
 static uint32_t dma_deferred_age_cycles;
 static int dma_in_deferred_process;
 

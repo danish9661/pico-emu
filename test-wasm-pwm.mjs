@@ -40,20 +40,21 @@ W(PWM + SET + EN, 0x01);
 ok((R(PWM + CSR0) & 1) !== 0, 'CSR_EN sets via EN SET-alias');
 
 // Guest-driven: Arduino analogWrite(16,192) enables slice 0.
-{
-  const uf2 = new Uint8Array(fs.readFileSync('/tmp/opencode/pwmt/build/pwmt.ino.uf2'));
+const pwmtPath = process.env.PWMT_UF2 || '/tmp/opencode/pwmt/build/pwmt.ino.uf2';
+if (fs.existsSync(pwmtPath)) {
+  const uf2 = new Uint8Array(fs.readFileSync(pwmtPath));
   const ptr = mod._malloc(uf2.length);
   mod.HEAPU8.set(uf2, ptr);
   mod._picoemu_load_uf2(ptr, uf2.length);
   mod._free(ptr);
-}
-mod._picoemu_reset();
-mod._picoemu_step(3000000);
-{
+  mod._picoemu_reset();
+  mod._picoemu_step(3000000);
   const t = tap(0);
   ok(t.en === 1, `guest analogWrite: enabled=1 (en=${t.en})`);
   const duty = Math.max(t.da, t.db);
   ok(duty >= 7400 && duty <= 7600, `guest analogWrite: duty ~7500 (da=${t.da} db=${t.db})`);
+} else {
+  console.log(`skip: guest analogWrite UF2 not found (${pwmtPath}; set PWMT_UF2 to run)`);
 }
 
 console.log(failures ? 'RESULT: FAIL' : 'RESULT: PASS');

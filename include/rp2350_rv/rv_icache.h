@@ -40,6 +40,7 @@ enum {
     RVCLS_OP_IMMX,  /* OP-IMM Zbb/Zbs shifts (funct7 in imm>>5) */
     RVCLS_SYSTEM,   /* CSR ops + ECALL/EBREAK/WFI/MRET (f3-discriminated) */
     RVCLS_FENCE,    /* MISC-MEM: FENCE / FENCE.I (NOP in this model) */
+    RVCLS_AMO,      /* A-ext: word atomics (funct5 in imm) */
     RVCLS_COUNT
 };
 
@@ -276,6 +277,9 @@ static inline void rv_icache_predecode(rv_icache_entry_t *e) {
     }
     case 0x73: e->imm = (int32_t)(ins >> 20); e->cls = RVCLS_SYSTEM; break;
     case 0x0F: e->cls = RVCLS_FENCE; break; /* FENCE / FENCE.I: NOP here */
+    case 0x2F:
+        if (e->f3 == 2) { e->imm = (int32_t)((ins >> 27) & 0x1F); e->cls = RVCLS_AMO; }
+        break;
     default: break;
     }
 }

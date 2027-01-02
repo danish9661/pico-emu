@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Pico-emu WASM Chrome Benchmark</title>
+  <style>
+    body { font-family: monospace; background: #111; color: #eee; padding: 16px; }
+    table { border-collapse: collapse; margin-top: 12px; }
+    th, td { border: 1px solid #444; padding: 4px 10px; text-align: right; }
+    th:first-child, td:first-child { text-align: left; }
+    .ok { color: #6f6; }
+    .warn { color: #fd6; }
+    .bad { color: #f66; }
+  </style>
+</head>
+<body>
+  <h2>Pico-emu WASM Chrome Benchmark (125 MHz, 2.5M chunks)</h2>
+  <div id="status">Loading WASM...</div>
+  <table id="results">
+    <thead>
+      <tr><th>Demo</th><th>Arch</th><th>Cycles</th><th>Wall (ms)</th><th>MIPS</th><th>1x RT</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+  <script type="module">
+    import PicoemuModule from './picoemu.wasm.js';
+    const status = document.getElementById('status');
+    const tbody = document.getElementById('results tbody') || document.querySelector('#results tbody');
+
+    const demos = [
+      ['interrupt_rv32.uf2', 1, 25000000],
+      ['eth_http_rv32.uf2', 1, 25000000],
+      ['rv32_tick.uf2', 1, 25000000],
+      ['pio_rv32.uf2', 1, 25000000],
+      ['timer_rv32.uf2', 1, 25000000],
+      ['dma_rv32.uf2', 1, 25000000],
+      ['wifi_rv32.uf2', 1, 25000000],
+      ['gpio_rv32.uf2', 1, 25000000],
+      ['hello_rv32.uf2', 1, 25000000],
+      ['dualcore_rv32.uf2', 1, 25000000],
+      ['wifi_webserver_rv32.uf2', 1, 25000000],
+      ['littleos_pico2_riscv.uf2', 1, 60000000],
+      ['littleos_pico2.uf2', 2, 50000000],
+    ];
+
+    try {
+      const mod = await PicoemuModule({ print: () => {}, printErr: () => {} });
+      const rows = [];
+      for (const [name, arch, steps] of demos) {
+        status.textContent = `Running ${name}...`;
+        await new Promise(r => setTimeout(r, 0));
+        const buf = new Uint8Array(await (await fetch('./' + name)).arrayBuffer());
+        mod._picoemu_init(arch);
+        mod._picoemu_set_clock(125);
+        const ptr = mod._malloc(buf.length);
+        mod.HEAPU8.set(buf, ptr);
+        mod._picoemu_load_uf2(ptr, buf.length);
+        mod._free(ptr);
+        mod._picoemu_reset();
+        const t0 = performance.now();
+        let total = 0;
+        while (total < steps) total += mod._picoemu_step(2500000);
+        const dt = performance.now() - t0;
+        const mips = total / (dt / 1000) / 1e6;
+        const xrt = (total / 125000) / dt;
+        const cls = xrt >= 1.0 ? 'ok' : (xrt >= 0.8 ? 'warn' : 'bad');
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${name}</td><td>${arch === 1 ? 'RV32' : 'M33'}</td><td>${total}</td><td>${dt.toFixed(1)}</td><td>${mips.toFixed(1)}</td><td class="${cls}">${xrt.toFixed(2)}x</td>`;
+        tbody.appendChild(tr);
+        rows.push({ name, arch: arch === 1 ? 'RV32' : 'M33', total, ms: +dt.toFixed(1), mips: +mips.toFixed(1), xrt: +xrt.toFixed(2) });
+      }
+      status.textContent = 'DONE';
+      window.__benchResults = rows;
+      console.log('BENCH_DONE', JSON.stringify(rows));
+    } catch (e) {
+      status.textContent = 'ERROR: ' + e.message;
+      console.error(e);
+    }
+  </script>
+</body>
+</html>

@@ -28,11 +28,16 @@ mod._picoemu_set_clock(125);
   ok(b > 0, `MP UF2 loads (${b} blocks)`);
 }
 mod._picoemu_reset();
-let total = 0, banner = '';
+let total = 0, banner = '', poked = false;
 for (let i = 0; i < 200 && !banner.includes('>>>'); i++) {
   mod._picoemu_step(4000000);
   total += 4000000;
   banner += drain();
+  // MicroPython v1.28.0 waits for first CDC RX byte before emitting its banner.
+  if (!poked && total >= 40000000 && !banner.includes('>>>')) {
+    mod._picoemu_write_uart(0x0d);
+    poked = true;
+  }
 }
 ok(banner.includes('MicroPython'), `MP banner at ~${total} steps`);
 ok(banner.includes('RP2350'), 'banner names RP2350');

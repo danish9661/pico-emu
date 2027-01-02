@@ -38,15 +38,15 @@ mod._picoemu_set_clock(125);
 const r = sddAdd('jsmirror:i2c=0,addr=0x3c');
 ok(r >= 0, `sdd_add jsmirror (r=${r})`);
 
-// 2) Addressed DW write -> ring [data, data, STOP], no abort.
+// 2) Addressed DW write -> ring [START|0x3c, data, data, STOP], no abort.
 mod._picoemu_mem_write32(I2C0 + TAR, 0x3c);
 mod._picoemu_mem_write32(I2C0 + DATA_CMD, 0x00);
 mod._picoemu_mem_write32(I2C0 + DATA_CMD, 0xae | STOP);
 ok(mod._picoemu_mem_read32(I2C0 + TX_ABRT) === 0, 'no TX abort on attached write');
-ok(mod._picoemu_jsmirror_pending() === 3, `ring pending==3 (got ${mod._picoemu_jsmirror_pending()})`);
+ok(mod._picoemu_jsmirror_pending() === 4, `ring pending==4 (got ${mod._picoemu_jsmirror_pending()})`);
 const e = drain();
-ok(e.length === 3 && e[0] === 0x00 && e[1] === 0xae && e[2] === 0x200,
-  `ring == [0x00,0xae,STOP] (got ${e.map(x => '0x' + x.toString(16)).join(',')})`);
+ok(e.length === 4 && e[0] === 0x13c && e[1] === 0x00 && e[2] === 0xae && e[3] === 0x200,
+  `ring == [0x13c,0x00,0xae,STOP] (got ${e.map(x => '0x' + x.toString(16)).join(',')})`);
 
 // 3) Empty address -> abort, ring silent.
 mod._picoemu_mem_write32(I2C0 + TAR, 0x40);
@@ -59,7 +59,7 @@ const r2 = sddAdd('jsmirror:i2c=0,addr=0x3c');
 ok(r2 >= 0, `second sdd_add (r=${r2})`);
 mod._picoemu_mem_write32(I2C0 + TAR, 0x3c);
 mod._picoemu_mem_write32(I2C0 + DATA_CMD, 0x00 | STOP);
-ok(mod._picoemu_jsmirror_pending() === 2, `ring alive after re-add (got ${mod._picoemu_jsmirror_pending()})`);
+ok(mod._picoemu_jsmirror_pending() === 3, `ring alive after re-add (got ${mod._picoemu_jsmirror_pending()})`);
 drain();
 
 console.log(failures ? 'RESULT: FAIL' : 'RESULT: PASS');

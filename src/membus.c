@@ -1838,6 +1838,19 @@ static int sio_mirror_access_blocked(uint32_t addr) {
  * ======================================================================== */
 
 void mem_write32(uint32_t addr, uint32_t val) {
+    /* Fast path: aligned/normal RAM write (skips TZ/ACCESSCTRL/ITM/XIP checks) */
+    if (__builtin_expect(!gdb.active && !dwt_itm_any_armed && !watch_count && !mem_heatmap_enabled &&
+                         (!membus_rp2350_mode || !cpu.is_nonsecure) &&
+                         addr - active_ram_base < active_ram_size - 3u, 1)) {
+        extern uint32_t arm_excl_any_valid;
+        extern uint32_t icache_ram_lo, icache_ram_hi;
+        if (__builtin_expect(arm_excl_any_valid, 0))
+            arm_excl_observe_store(get_active_core(), addr);
+        memcpy(&get_ram()[addr - active_ram_base], &val, 4);
+        if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+            icache_invalidate_addr(addr);
+        return;
+    }
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
     /* DWT->ITM sampling point (ACTION=0b11 PC/value forms): gate on
@@ -2585,6 +2598,18 @@ void mem_write16(uint32_t addr, uint16_t val) {
 }
 
 void mem_write8(uint32_t addr, uint8_t val) {
+    if (__builtin_expect(!gdb.active && !dwt_itm_any_armed && !watch_count && !mem_heatmap_enabled &&
+                         (!membus_rp2350_mode || !cpu.is_nonsecure) &&
+                         addr - active_ram_base < active_ram_size, 1)) {
+        extern uint32_t arm_excl_any_valid;
+        extern uint32_t icache_ram_lo, icache_ram_hi;
+        if (__builtin_expect(arm_excl_any_valid, 0))
+            arm_excl_observe_store(get_active_core(), addr);
+        get_ram()[addr - active_ram_base] = val;
+        if (__builtin_expect(addr >= icache_ram_lo && addr <= icache_ram_hi + 2u, 0))
+            icache_invalidate_addr(addr);
+        return;
+    }
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 1);
     if (__builtin_expect(dwt_itm_any_armed, 0))
@@ -2666,7 +2691,6 @@ void mem_write8(uint32_t addr, uint8_t val) {
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
         get_ram()[addr - active_ram_base] = val;
         icache_invalidate_addr(addr);
-        jit_invalidate_addr(addr);
         return;
     }
 
@@ -2775,6 +2799,13 @@ void mem_write8(uint32_t addr, uint8_t val) {
 }
 
 static uint32_t mem_read32_impl(uint32_t addr) {
+    if (__builtin_expect(!gdb.active && !watch_count && !mem_heatmap_enabled &&
+                         (!membus_rp2350_mode || !cpu.is_nonsecure) &&
+                         addr - active_ram_base < active_ram_size - 3u, 1)) {
+        uint32_t val;
+        memcpy(&val, &get_ram()[addr - active_ram_base], 4);
+        return val;
+    }
 
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 4);
@@ -3276,6 +3307,11 @@ uint16_t mem_read16(uint32_t addr) {
 }
 
 static uint8_t mem_read8_impl(uint32_t addr) {
+    if (__builtin_expect(!gdb.active && !watch_count && !mem_heatmap_enabled &&
+                         (!membus_rp2350_mode || !cpu.is_nonsecure) &&
+                         addr - active_ram_base < active_ram_size, 1)) {
+        return get_ram()[addr - active_ram_base];
+    }
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_read(addr, 1);
     addr = sram_alias_translate(addr);

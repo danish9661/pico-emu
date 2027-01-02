@@ -122,6 +122,15 @@ static inline uint32_t rv_read32(rv_cpu_state_t *cpu, uint32_t addr) {
                 return rp2350_periph_read32(&bus->periph, addr);
             return uart_read32(blk == RP2350_UART0_BASE ? 0 : 1, addr & 0xFFFu);
         }
+        if (blk == RP2350_PIO2_BASE || blk == RP2350_PIO0_BASE ||
+            blk == RP2350_PIO1_BASE) {
+            extern uint32_t pio_read32(int pio_num, uint32_t offset);
+            rv_bus_set_hart(cpu);
+            int pnum = (blk == RP2350_PIO2_BASE) ? 2 :
+                       (blk == RP2350_PIO0_BASE) ? 0 : 1;
+            if (rv_ac_blocked_idx(bus, cpu, (uint32_t)(19 + pnum))) return 0;
+            return pio_read32(pnum, addr & 0xFFFu);
+        }
         rv_bus_set_hart(cpu);
         return rv_mem_read32(bus, addr); }
     return mem_read32(addr);
@@ -2430,6 +2439,10 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
         }
         return n;
     }
+    rv_icache_t *ic = (rv_icache_t *)cpu->icache;
+    uint32_t *rx = cpu->x;
+    rv_membus_state_t *fast_bus = (rv_membus_state_t *)cpu->bus;
+    uint8_t *fast_sram = fast_bus ? fast_bus->sram : NULL;
     while (n < budget) {
         if (cpu->is_halted || cpu->is_wfi) break;
         uint32_t pc = cpu->pc;
@@ -2444,8 +2457,643 @@ int rv_run_block(rv_cpu_state_t *cpu, int budget) {
         if (pc == RV_ROM_FN_TABLE_LOOKUP ||
             pc == RV_ROM_FN_TABLE_LOOKUP_ENTRY ||
             (pc >= RV_ROM_FN_MEMCPY && pc < RV_ROM_FN_LAST)) break;
+
+        /* v2 loop-level WASM trace compiler (hoists regs to WASM locals
+         * and keeps loop back-edges inside one compiled WASM function). */
+#ifdef __EMSCRIPTEN__
+        {
+            extern int rv_wasm_jit_run(rv_cpu_state_t *cpu, int budget);
+            int jn = rv_wasm_jit_run(cpu, budget - n);
+            if (jn > 0) {
+                n += jn;
+                continue;
+            }
+        }
+#endif
+        /* Pre-decoded icache superblock fast path: executes directly
+         * from rv_icache_entry_t (cls/rd/rs1/rs2/f3/imm computed once
+         * at insert) with pc, n, rx, and ic kept in local registers.
+         * Exits to the outer loop on cache miss, ROM stub, un-inlined
+         * class, misaligned load/store, or budget exhaustion. */
+        if (ic && n < budget) {
+            int n0 = n;
+            while (n < budget) {
+                if (__builtin_expect(pc < RV_ROM_FN_LAST, 0) &&
+                    (pc == RV_ROM_FN_TABLE_LOOKUP ||
+                     pc == RV_ROM_FN_TABLE_LOOKUP_ENTRY ||
+                     pc >= RV_ROM_FN_MEMCPY))
+                    break;
+                const rv_icache_entry_t *e = &ic->entries[(pc >> 1) & RV_ICACHE_MASK];
+                if (e->tag != pc) break;
+                uint32_t cls = e->cls;
+                if (cls == RVCLS_NONE) break;
+                uint32_t rd = e->rd, rs1 = e->rs1, rs2 = e->rs2;
+                int32_t imm = e->imm;
+                switch (cls) {
+                case RVCLS_SYSTEM: {
+                    uint32_t f3 = e->f3;
+                    if (f3 == 0) goto icache_exit; /* ECALL/EBREAK/WFI/MRET */
+                    uint16_t csr = (uint16_t)(imm & 0xFFF);
+                    uint32_t src = (f3 >= 5) ? rs1 : rx[rs1];
+                    if (csr >= CSR_MEIEA && csr <= CSR_MEIPRA)
+                        cpu->meiea_index = ((f3 == 1 || f3 == 5) || src != 0)
+                                           ? (src & (csr == CSR_MEIPRA ? 0x7F : 0x1F)) : 0;
+                    uint32_t old_val = (csr == CSR_MSTATUS) ? cpu->csr[CSR_MSTATUS] : rv_csr_read(cpu, csr);
+                    uint32_t new_val;
+                    int do_write = 1;
+                    switch (f3) {
+                    case 1: new_val = src; break;
+                    case 2: new_val = old_val | src; break;
+                    case 3: new_val = old_val & ~src; break;
+                    case 5: new_val = src; break;
+                    case 6: new_val = old_val | src; break;
+                    case 7: new_val = old_val & ~src; break;
+                    default: goto icache_exit;
+                    }
+                    if (f3 == 2 || f3 == 3) { if (src == 0) do_write = 0; }
+                    else if (f3 >= 5 && rs1 == 0) do_write = (f3 == 5);
+                    if (do_write) {
+                        if (csr == CSR_MSTATUS) cpu->csr[CSR_MSTATUS] = new_val;
+                        else rv_csr_write(cpu, csr, new_val);
+                    }
+                    if (rd) rx[rd] = old_val;
+                    pc += 4;
+                    n++;
+                    if (do_write && csr == CSR_MSTATUS && (new_val & MSTATUS_MIE)) {
+#ifdef __EMSCRIPTEN__
+                        if (cpu->hart_id == 0 && fast_bus) {
+                            extern int rv_wasm_tick_timers(uint64_t now_cycles);
+                            if (rv_wasm_tick_timers(cpu->cycle_count + (uint64_t)(n - n0)))
+                                goto icache_exit;
+                            continue;
+                        }
+#endif
+                        goto icache_exit;
+                    }
+                    continue;
+                }
+                case RVCLS_OP_IMM: {
+                    uint32_t src = rx[rs1];
+                    uint32_t res;
+                    switch (e->f3) {
+                    case 0: res = src + (uint32_t)imm; break;
+                    case 1: res = src << (imm & 0x1F); break;
+                    case 2: res = ((int32_t)src < imm) ? 1u : 0u; break;
+                    case 3: res = (src < (uint32_t)imm) ? 1u : 0u; break;
+                    case 4: res = src ^ (uint32_t)imm; break;
+                    case 5: res = (imm & 0x400)
+                                  ? (uint32_t)((int32_t)src >> (imm & 0x1F))
+                                  : (src >> (imm & 0x1F)); break;
+                    case 6: res = src | (uint32_t)imm; break;
+                    default: res = src & (uint32_t)imm; break;
+                    }
+                    if (rd) rx[rd] = res;
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_REG: {
+                    uint32_t a = rx[rs1], b = rx[rs2], res;
+                    int sub = (imm == 0x20);
+                    switch (e->f3) {
+                    case 0: res = sub ? (a - b) : (a + b); break;
+                    case 1: res = a << (b & 0x1F); break;
+                    case 2: res = ((int32_t)a < (int32_t)b) ? 1u : 0u; break;
+                    case 3: res = (a < b) ? 1u : 0u; break;
+                    case 4: res = a ^ b; break;
+                    case 5: res = sub ? (uint32_t)((int32_t)a >> (b & 0x1F))
+                                      : (a >> (b & 0x1F)); break;
+                    case 6: res = sub ? (a | ~b) : (a | b); break;
+                    default: res = sub ? (a & ~b) : (a & b); break;
+                    }
+                    if (rd) rx[rd] = res;
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_REGX: {
+                    uint32_t a = rx[rs1], b = rx[rs2], res;
+                    if (imm == 0x01) {
+                        switch (e->f3) {
+                        case 0: res = a * b; break;
+                        case 1: res = (uint32_t)(((int64_t)(int32_t)a * (int64_t)(int32_t)b) >> 32); break;
+                        case 2: res = (uint32_t)(((int64_t)(int32_t)a * (uint64_t)b) >> 32); break;
+                        case 3: res = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break;
+                        case 4: res = (b == 0) ? 0xFFFFFFFFu : (((int32_t)a == INT32_MIN && (int32_t)b == -1) ? a : (uint32_t)((int32_t)a / (int32_t)b)); break;
+                        case 5: res = (b == 0) ? 0xFFFFFFFFu : (a / b); break;
+                        case 6: res = (b == 0) ? a : (((int32_t)a == INT32_MIN && (int32_t)b == -1) ? 0u : (uint32_t)((int32_t)a % (int32_t)b)); break;
+                        default: res = (b == 0) ? a : (a % b); break;
+                        }
+                    } else if (imm == 0x10) {
+                        if (e->f3 == 2) res = b + (a << 1);
+                        else if (e->f3 == 4) res = b + (a << 2);
+                        else if (e->f3 == 6) res = b + (a << 3);
+                        else goto icache_exit;
+                    } else if (imm == 0x05) {
+                        if (e->f3 == 4) res = ((int32_t)a < (int32_t)b) ? a : b;
+                        else if (e->f3 == 5) res = (a < b) ? a : b;
+                        else if (e->f3 == 6) res = ((int32_t)a > (int32_t)b) ? a : b;
+                        else if (e->f3 == 7) res = (a > b) ? a : b;
+                        else goto icache_exit;
+                    } else if (imm == 0x04) {
+                        if (e->f3 == 4) res = (a & 0xFFFFu) | ((b & 0xFFFFu) << 16);
+                        else if (e->f3 == 5 || e->f3 == 7) res = (a & 0xFFu) | ((b & 0xFFu) << 8);
+                        else goto icache_exit;
+                    } else if (imm == 0x24) {
+                        uint32_t sh = b & 0x1F;
+                        if (e->f3 == 1) res = a & ~(1u << sh);
+                        else if (e->f3 == 5) res = (a >> sh) & 1u;
+                        else goto icache_exit;
+                    } else if (imm == 0x14 && e->f3 == 1) {
+                        res = a | (1u << (b & 0x1F));
+                    } else if (imm == 0x34 && e->f3 == 1) {
+                        res = a ^ (1u << (b & 0x1F));
+                    } else {
+                        goto icache_exit;
+                    }
+                    if (rd) rx[rd] = res;
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_IMMX: {
+                    uint32_t src = rx[rs1];
+                    uint32_t f7 = ((uint32_t)imm >> 5) & 0x7F;
+                    uint32_t sh = (uint32_t)imm & 0x1F;
+                    uint32_t res;
+                    if (e->f3 == 1) {
+                        if (f7 == 0x14) res = src | (1u << sh);
+                        else if (f7 == 0x24) res = src & ~(1u << sh);
+                        else if (f7 == 0x34) res = src ^ (1u << sh);
+                        else if (f7 == 0x30) {
+                            switch (sh) {
+                            case 0: res = src ? (uint32_t)__builtin_clz(src) : 32u; break;
+                            case 1: res = src ? (uint32_t)__builtin_ctz(src) : 32u; break;
+                            case 2: res = (uint32_t)__builtin_popcount(src); break;
+                            case 4: res = (uint32_t)(int32_t)(int8_t)src; break;
+                            case 5: res = (uint32_t)(int32_t)(int16_t)src; break;
+                            default: goto icache_exit;
+                            }
+                        } else goto icache_exit;
+                    } else if (e->f3 == 5) {
+                        if (f7 == 0x24) res = (src >> sh) & 1u;
+                        else if (f7 == 0x30) res = sh ? ((src >> sh) | (src << (32 - sh))) : src;
+                        else if (f7 == 0x34 && sh == 0x18) res = __builtin_bswap32(src);
+                        else if (f7 == 0x14 && sh == 7) {
+                            res = 0;
+                            if (src & 0x000000FFu) res |= 0x000000FFu;
+                            if (src & 0x0000FF00u) res |= 0x0000FF00u;
+                            if (src & 0x00FF0000u) res |= 0x00FF0000u;
+                            if (src & 0xFF000000u) res |= 0xFF000000u;
+                        } else goto icache_exit;
+                    } else goto icache_exit;
+                    if (rd) rx[rd] = res;
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_BRANCH: {
+                    uint32_t a = rx[rs1], b = rx[rs2];
+                    int taken;
+                    switch (e->f3) {
+                    case 0: taken = (a == b); break;
+                    case 1: taken = (a != b); break;
+                    case 4: taken = ((int32_t)a < (int32_t)b); break;
+                    case 5: taken = ((int32_t)a >= (int32_t)b); break;
+                    case 6: taken = (a < b); break;
+                    case 7: taken = (a >= b); break;
+                    default: goto icache_exit;
+                    }
+                    pc = taken ? (pc + (uint32_t)imm) : (pc + 4);
+                    if (taken && imm == -12 && e->f3 == 1 && rs2 == 0) {
+                        /* Fused 4-insn poll-with-timeout:
+                         *   top+0: lw rd, off(base)
+                         *   top+4: beqz/bnez rd, out
+                         *   top+8: addi ctr, ctr, -1
+                         *   top+12: bnez ctr, top */
+                        uint32_t top = pc;
+                        const rv_icache_entry_t *e0 = &ic->entries[(top >> 1) & RV_ICACHE_MASK];
+                        const rv_icache_entry_t *e1 = &ic->entries[((top + 4) >> 1) & RV_ICACHE_MASK];
+                        const rv_icache_entry_t *e2 = &ic->entries[((top + 8) >> 1) & RV_ICACHE_MASK];
+                        if (e0->tag == top && e0->cls == RVCLS_OP_LOAD && e0->f3 == 2 &&
+                            e1->tag == top + 4 && e1->cls == RVCLS_OP_BRANCH && e1->rs2 == 0 &&
+                            (e1->f3 == 0 || e1->f3 == 1) && e1->rs1 == e0->rd && e0->rd != rs1 &&
+                            e2->tag == top + 8 && e2->cls == RVCLS_OP_IMM && e2->f3 == 0 &&
+                            e2->rd == rs1 && e2->rs1 == rs1 && e2->imm == -1 && e0->rs1 != rs1) {
+                            uint32_t paddr = rx[e0->rs1] + (uint32_t)e0->imm;
+                            if (!(paddr & 3u)) {
+                                uint32_t ctr = rx[rs1];
+                                uint32_t val = 0;
+                                int exit_eq = (e1->f3 == 0);
+                                uint32_t soff = paddr - RV_SRAM_FAST_BASE;
+                                int in_sram = (fast_sram != NULL && soff <= RV_SRAM_SIZE - 4u);
+                                n++;
+                                while (n + 4 <= budget && ctr != 0) {
+                                    if (in_sram) memcpy(&val, fast_sram + soff, 4);
+                                    else val = rv_read32(cpu, paddr);
+                                    int branch_out = exit_eq ? (val == 0) : (val != 0);
+                                    if (e0->rd) rx[e0->rd] = val;
+                                    if (branch_out) {
+                                        n += 2;
+                                        pc = (top + 4) + (uint32_t)e1->imm;
+                                        rx[rs1] = ctr;
+                                        goto icache_exit;
+                                    }
+                                    ctr--;
+                                    n += 4;
+                                }
+                                rx[rs1] = ctr;
+                                pc = (ctr == 0) ? (top + 16) : top;
+                                goto icache_exit;
+                            }
+                        }
+                    } else if (taken && imm == -16 && e->f3 == 1 && rs2 == 0) {
+                        /* Fused 5-insn masked poll-with-timeout:
+                         *   top+0: lw rd, off(base)
+                         *   top+4: andi rd, rd, mask
+                         *   top+8: beqz/bnez rd, out
+                         *   top+12: addi ctr, ctr, -1
+                         *   top+16: bnez ctr, top */
+                        uint32_t top = pc;
+                        const rv_icache_entry_t *e0 = &ic->entries[(top >> 1) & RV_ICACHE_MASK];
+                        const rv_icache_entry_t *e1 = &ic->entries[((top + 4) >> 1) & RV_ICACHE_MASK];
+                        const rv_icache_entry_t *e2 = &ic->entries[((top + 8) >> 1) & RV_ICACHE_MASK];
+                        const rv_icache_entry_t *e3 = &ic->entries[((top + 12) >> 1) & RV_ICACHE_MASK];
+                        if (e0->tag == top && e0->cls == RVCLS_OP_LOAD && e0->f3 == 2 &&
+                            e1->tag == top + 4 && e1->cls == RVCLS_OP_IMM && e1->f3 == 7 &&
+                            e1->rd == e0->rd && e1->rs1 == e0->rd && e0->rd != rs1 &&
+                            e2->tag == top + 8 && e2->cls == RVCLS_OP_BRANCH && e2->rs2 == 0 &&
+                            (e2->f3 == 0 || e2->f3 == 1) && e2->rs1 == e0->rd &&
+                            e3->tag == top + 12 && e3->cls == RVCLS_OP_IMM && e3->f3 == 0 &&
+                            e3->rd == rs1 && e3->rs1 == rs1 && e3->imm == -1 && e0->rs1 != rs1) {
+                            uint32_t paddr = rx[e0->rs1] + (uint32_t)e0->imm;
+                            if (!(paddr & 3u)) {
+                                uint32_t ctr = rx[rs1];
+                                uint32_t mask = (uint32_t)e1->imm;
+                                int exit_eq = (e2->f3 == 0);
+                                uint32_t val = 0;
+                                n++;
+                                /* Read-only, side-effect-free status regs cannot change
+                                 * inside this loop (no pio_step/uart_tick/timer_tick runs
+                                 * until we exit the block). Sample once and advance O(1). */
+                                int ro_stat = (paddr == 0x50200004u || paddr == 0x50300004u ||
+                                               paddr == 0x50400004u || paddr == 0x40070018u ||
+                                               paddr == 0x40078018u || paddr == 0x4008000Cu ||
+                                               paddr == 0x4008800Cu);
+                                if (ro_stat && n + 5 <= budget && ctr != 0) {
+                                    val = rv_read32(cpu, paddr) & mask;
+                                    int branch_out = exit_eq ? (val == 0) : (val != 0);
+                                    if (e0->rd) rx[e0->rd] = val;
+                                    if (branch_out) {
+                                        n += 3;
+                                        pc = (top + 8) + (uint32_t)e2->imm;
+                                        rx[rs1] = ctr;
+                                        goto icache_exit;
+                                    }
+                                    uint32_t max_iters = (uint32_t)((budget - n) / 5);
+                                    uint32_t run = (ctr < max_iters) ? ctr : max_iters;
+                                    ctr -= run;
+                                    n += (int)(run * 5);
+                                    rx[rs1] = ctr;
+                                    pc = (ctr == 0) ? (top + 20) : top;
+                                    goto icache_exit;
+                                }
+                                while (n + 5 <= budget && ctr != 0) {
+                                    val = rv_read32(cpu, paddr) & mask;
+                                    int branch_out = exit_eq ? (val == 0) : (val != 0);
+                                    if (e0->rd) rx[e0->rd] = val;
+                                    if (branch_out) {
+                                        n += 3;
+                                        pc = (top + 8) + (uint32_t)e2->imm;
+                                        rx[rs1] = ctr;
+                                        goto icache_exit;
+                                    }
+                                    ctr--;
+                                    n += 5;
+                                }
+                                rx[rs1] = ctr;
+                                pc = (ctr == 0) ? (top + 20) : top;
+                                goto icache_exit;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case RVCLS_OP_LOAD: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    uint32_t val;
+                    switch (e->f3) {
+                    case 0: val = (uint32_t)(int32_t)(int8_t)rv_read8(cpu, addr); break;
+                    case 1: if (addr & 1) goto icache_exit; val = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr); break;
+                    case 2: {
+                        if (addr & 3) goto icache_exit;
+                        uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                        if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                            memcpy(&val, fast_sram + soff, 4);
+                        else if (addr == RP2350_TIMER0_BASE + 0x28u)
+                            val = (uint32_t)timer_state.time_us;
+                        else if (addr == RP2350_TIMER0_BASE + 0x24u)
+                            val = (uint32_t)(timer_state.time_us >> 32);
+                        else
+                            val = rv_read32(cpu, addr);
+                        break;
+                    }
+                    case 4: val = rv_read8(cpu, addr); break;
+                    case 5: if (addr & 1) goto icache_exit; val = rv_read16(cpu, addr); break;
+                    default: goto icache_exit;
+                    }
+                    if (rd) rx[rd] = val;
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_STORE: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    switch (e->f3) {
+                    case 0: rv_write8(cpu, addr, (uint8_t)rx[rs2]); break;
+                    case 1: if (addr & 1) goto icache_exit; rv_write16(cpu, addr, (uint16_t)rx[rs2]); break;
+                    case 2: {
+                        if (addr & 3) goto icache_exit;
+                        uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                        if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                            memcpy(fast_sram + soff, &rx[rs2], 4);
+                        else
+                            rv_write32(cpu, addr, rx[rs2]);
+                        break;
+                    }
+                    default: goto icache_exit;
+                    }
+                    pc += 4;
+                    break;
+                }
+                case RVCLS_OP_LUI:
+                    if (rd) rx[rd] = (uint32_t)imm;
+                    pc += 4;
+                    break;
+                case RVCLS_OP_AUIPC:
+                    if (rd) rx[rd] = pc + (uint32_t)imm;
+                    pc += 4;
+                    break;
+                case RVCLS_OP_JAL: {
+                    uint32_t tgt = pc + (uint32_t)imm;
+                    if (tgt & 1) goto icache_exit;
+                    if (rd) rx[rd] = pc + 4;
+                    else if (imm == 0) {
+                        /* Infinite self-loop (`j .`): jump to block budget edge
+                         * so IRQs/timers still fire at exact cycle boundaries. */
+                        int rem = budget - n;
+                        if (rem > 1) {
+                            n = budget - 1;
+                            cpu->step_count += (uint32_t)(rem - 1);
+                            cpu->cycle_count += (uint32_t)(rem - 1);
+                            cpu->instret_count += (uint32_t)(rem - 1);
+                        }
+                    }
+                    pc = tgt;
+                    break;
+                }
+                case RVCLS_OP_JALR: {
+                    uint32_t tgt = (rx[rs1] + (uint32_t)imm) & ~1u;
+                    if (rd) rx[rd] = pc + 4;
+                    pc = tgt;
+                    break;
+                }
+                case RVCLS_FENCE:
+                    pc += 4;
+                    break;
+                case RVCLS_AMO: {
+                    uint32_t addr = rx[rs1];
+                    if (addr & 3u) goto icache_exit;
+                    uint32_t f5 = (uint32_t)imm;
+                    uint32_t res;
+                    switch (f5) {
+                    case 0x02: /* LR.W */
+                        res = rv_read32(cpu, addr);
+                        cpu->lr_reservation = addr;
+                        cpu->lr_valid = 1;
+                        break;
+                    case 0x03: /* SC.W */
+                        if (cpu->lr_valid && cpu->lr_reservation == addr) {
+                            rv_write32(cpu, addr, rx[rs2]);
+                            res = 0;
+                        } else {
+                            res = 1;
+                        }
+                        cpu->lr_valid = 0;
+                        break;
+                    case 0x01: /* AMOSWAP.W */
+                        res = rv_read32(cpu, addr);
+                        rv_write32(cpu, addr, rx[rs2]);
+                        break;
+                    case 0x00: /* AMOADD.W */
+                        res = rv_read32(cpu, addr);
+                        rv_write32(cpu, addr, res + rx[rs2]);
+                        break;
+                    case 0x0C: /* AMOAND.W */
+                        res = rv_read32(cpu, addr);
+                        rv_write32(cpu, addr, res & rx[rs2]);
+                        break;
+                    case 0x08: /* AMOOR.W */
+                        res = rv_read32(cpu, addr);
+                        rv_write32(cpu, addr, res | rx[rs2]);
+                        break;
+                    case 0x04: /* AMOXOR.W */
+                        res = rv_read32(cpu, addr);
+                        rv_write32(cpu, addr, res ^ rx[rs2]);
+                        break;
+                    default:
+                        goto icache_exit;
+                    }
+                    if (rd) rx[rd] = res;
+                    pc += 4;
+                    break;
+                }
+                /* Compressed RV32C instructions (predecoded in rv_icache_t) */
+                case RVCLS_C_ADDI:
+                    if (rd) rx[rd] += (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_LI:
+                    if (rd) rx[rd] = (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_LUI:
+                    if (rd) rx[rd] = (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_ADDI16SP:
+                    rx[2] += (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_ADDI4SPN:
+                    rx[rd] = rx[2] + (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_SLLI:
+                    if (rd) rx[rd] <<= (imm & 0x1F);
+                    pc += 2;
+                    break;
+                case RVCLS_C_SRLI:
+                    rx[rd] >>= (imm & 0x1F);
+                    pc += 2;
+                    break;
+                case RVCLS_C_SRAI:
+                    rx[rd] = (uint32_t)((int32_t)rx[rd] >> (imm & 0x1F));
+                    pc += 2;
+                    break;
+                case RVCLS_C_ANDI:
+                    rx[rd] &= (uint32_t)imm;
+                    pc += 2;
+                    break;
+                case RVCLS_C_SUB:
+                    rx[rd] -= rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_XOR:
+                    rx[rd] ^= rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_OR:
+                    rx[rd] |= rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_AND:
+                    rx[rd] &= rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_MV:
+                    if (rd) rx[rd] = rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_ADD:
+                    if (rd) rx[rd] += rx[rs2];
+                    pc += 2;
+                    break;
+                case RVCLS_C_LW: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    if (addr & 3) goto icache_exit;
+                    uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                    if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                        memcpy(&rx[rd], fast_sram + soff, 4);
+                    else if ((addr & ~0xFu) == (RP2350_TIMER0_BASE + 0x20u)) {
+                        if (addr == RP2350_TIMER0_BASE + 0x28u)
+                            rx[rd] = (uint32_t)timer_state.time_us;
+                        else if (addr == RP2350_TIMER0_BASE + 0x24u)
+                            rx[rd] = (uint32_t)(timer_state.time_us >> 32);
+                        else
+                            rx[rd] = rv_read32(cpu, addr);
+                    } else
+                        rx[rd] = rv_read32(cpu, addr);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_SW: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    if (addr & 3) goto icache_exit;
+                    uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                    if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                        memcpy(fast_sram + soff, &rx[rs2], 4);
+                    else
+                        rv_write32(cpu, addr, rx[rs2]);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_LWSP: {
+                    uint32_t addr = rx[2] + (uint32_t)imm;
+                    if (addr & 3) goto icache_exit;
+                    if (rd) {
+                        uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                        if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                            memcpy(&rx[rd], fast_sram + soff, 4);
+                        else
+                            rx[rd] = rv_read32(cpu, addr);
+                    }
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_SWSP: {
+                    uint32_t addr = rx[2] + (uint32_t)imm;
+                    if (addr & 3) goto icache_exit;
+                    uint32_t soff = addr - RV_SRAM_FAST_BASE;
+                    if (fast_sram && soff <= RV_SRAM_SIZE - 4u)
+                        memcpy(fast_sram + soff, &rx[rs2], 4);
+                    else
+                        rv_write32(cpu, addr, rx[rs2]);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_LBU:
+                    rx[rd] = rv_read8(cpu, rx[rs1] + (uint32_t)imm);
+                    pc += 2;
+                    break;
+                case RVCLS_C_LHU: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    if (addr & 1) goto icache_exit;
+                    rx[rd] = rv_read16(cpu, addr);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_LH: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    if (addr & 1) goto icache_exit;
+                    rx[rd] = (uint32_t)(int32_t)(int16_t)rv_read16(cpu, addr);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_SB:
+                    rv_write8(cpu, rx[rs1] + (uint32_t)imm, (uint8_t)rx[rs2]);
+                    pc += 2;
+                    break;
+                case RVCLS_C_SH: {
+                    uint32_t addr = rx[rs1] + (uint32_t)imm;
+                    if (addr & 1) goto icache_exit;
+                    rv_write16(cpu, addr, (uint16_t)rx[rs2]);
+                    pc += 2;
+                    break;
+                }
+                case RVCLS_C_BEQZ:
+                    pc = (rx[rs1] == 0) ? (pc + (uint32_t)imm) : (pc + 2);
+                    break;
+                case RVCLS_C_BNEZ:
+                    pc = (rx[rs1] != 0) ? (pc + (uint32_t)imm) : (pc + 2);
+                    break;
+                case RVCLS_C_J:
+                    if (imm == 0) {
+                        int rem = budget - n;
+                        if (rem > 1) {
+                            n = budget - 1;
+                            cpu->step_count += (uint32_t)(rem - 1);
+                            cpu->cycle_count += (uint32_t)(rem - 1);
+                            cpu->instret_count += (uint32_t)(rem - 1);
+                        }
+                    }
+                    pc = pc + (uint32_t)imm;
+                    break;
+                case RVCLS_C_JAL:
+                    rx[1] = pc + 2;
+                    pc = pc + (uint32_t)imm;
+                    break;
+                case RVCLS_C_JR:
+                    pc = rx[rd] & ~1u;
+                    break;
+                case RVCLS_C_JALR: {
+                    uint32_t tgt = rx[rd] & ~1u;
+                    rx[1] = pc + 2;
+                    pc = tgt;
+                    break;
+                }
+                default:
+                    goto icache_exit;
+                }
+                n++;
+            }
+        icache_exit:
+            if (n > n0) {
+                uint32_t d = (uint32_t)(n - n0);
+                rx[0] = 0;
+                cpu->pc = pc;
+                cpu->step_count += d;
+                cpu->cycle_count += d;
+                cpu->instret_count += d;
+                continue;
+            }
+        }
         /* Fused countdown peek (icache or direct SRAM fetch). */
-        rv_icache_t *ic = (rv_icache_t *)cpu->icache;
         int have_peek = 0; uint32_t peek_ins = 0; uint8_t peek_sz = 0;
         {
             uint32_t i0, i1; uint8_t s0, s1;
