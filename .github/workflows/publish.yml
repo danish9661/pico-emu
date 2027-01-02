@@ -17,7 +17,7 @@ on:
         default: "Pico-emu RP2040/RP2350 (M0+/M33/RV32) browser emulator (WASM)"
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -117,3 +117,17 @@ jobs:
           npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: "v${{ inputs.version }}"
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skipping creation."
+          else
+            gh release create "$TAG" \
+              --target "${{ github.sha }}" \
+              --title "$TAG" \
+              --generate-notes
+          fi
