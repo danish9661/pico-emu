@@ -153,6 +153,7 @@ static void reset_cpu(void) {
     set_active_core(CORE0);
     watchdog_reboot_pending = 0;
     mem_set_ram_ptr(cpu.ram, RAM_BASE, RAM_SIZE);
+    icache_invalidate_all();
     nvic_reset();
     timer_reset();
     rom_init();
