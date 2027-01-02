@@ -12539,13 +12539,28 @@ TEST(test_usbhost_registry_and_hid) {
     ASSERT_EQ(1, d[0], "report protocol");
     PASS();
 }
+/* Unique temp-file path under $TMPDIR/$TMP (default /tmp) for tests
+ * that round-trip through a real file. Never hardcode a private
+ * directory (e.g. /tmp/opencode): CI runners don't have it, the
+ * fopen fails, and ASSERT returns mid-test, leaking half-restored
+ * global state (membus_rp2350_mode, PSRAM config) into later tests. */
+static void test_tmp_path(char *buf, size_t bufsz, const char *tag) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = getenv("TMP");
+    if (!dir || !*dir) dir = "/tmp";
+    snprintf(buf, bufsz, "%s/picoemu-test-%s-XXXXXX", dir, tag);
+    int fd = mkstemp(buf);
+    if (fd >= 0) { close(fd); unlink(buf); }
+    else snprintf(buf, bufsz, "%s/picoemu-test-%s-%ld", dir, tag, (long)getpid());
+}
 TEST(test_usbhost_msc_bot) {
     /* MSC BOT: CBW(READ CAPACITY) -> data IN -> CSW; CBW(INQUIRY). */
     extern int usbhost_open_msc(const char *path);
     extern void usbhost_parse_config(const uint8_t *buf, int len);
     extern int usbhost_ep_in(int epnum, int iface_class, uint8_t *buf, int cap);
     extern int usbhost_ep_out(int epnum, int iface_class, const uint8_t *buf, int len);
-    const char *path = "/tmp/opencode/picoemu-test-msc.img";
+    char path[512];
+    test_tmp_path(path, sizeof(path), "msc.img");
     FILE *f = fopen(path, "wb");
     ASSERT_TRUE(f != NULL, "create msc image");
     static const uint8_t sector[512];
@@ -12593,7 +12608,8 @@ TEST(test_usbhost_composite_cdc_and_out_nak) {
      * completing them (that livelocked CP's TinyUSB task on EP4,
      * filling the loopback queue then completing len 0 forever). */
     extern int usbhost_open_msc(const char *path);
-    const char *msc_path = "/tmp/opencode/picoemu-test-msc-composite.img";
+    char msc_path[512];
+    test_tmp_path(msc_path, sizeof(msc_path), "msc-composite.img");
     { FILE *mf = fopen(msc_path, "wb");
       ASSERT_TRUE(mf != NULL, "create composite msc image");
       static const uint8_t zeros[512];
@@ -12944,7 +12960,8 @@ TEST(test_savestate_roundtrip) {
     ((uint8_t *)buf)[0] = 'X';
     ASSERT_EQ(0, savestate_load(buf, n), "bad magic rejected");
     /* File round-trip */
-    const char *path = "/tmp/opencode/picoemu-test-state.bin";
+    char path[512];
+    test_tmp_path(path, sizeof(path), "state.bin");
     ASSERT_EQ(1, savestate_save_file(path), "save file");
     mem_write32(addr, 0x12345678u);
     ASSERT_EQ(1, savestate_load_file(path), "load file");
@@ -13262,7 +13279,8 @@ TEST(test_smp_bond_file_persistence) {
     /* File-backed bonds: pair, verify the bond file is written,
      * clear the in-memory store, reload from file, and confirm the
      * LTK is restored on reconnect; forget updates the file. */
-    static const char *path = "/tmp/opencode/picoemu-test-bonds.bin";
+    char path[512];
+    test_tmp_path(path, sizeof(path), "bonds.bin");
     static const uint8_t peer_cfm[16] =
         {0xc9,0x7e,0x46,0xe8,0x2c,0xa6,0xce,0xf8,
          0x79,0x3e,0x85,0xf6,0xe8,0x25,0x9f,0x83};
@@ -18287,13 +18305,33 @@ TEST(test_savestate_psram) {
     ASSERT_EQ(0x11223344u, mem_read32(QDEV_PSRAM_XIP_BASE + 0x40),
               "XIP window reads restored bytes");
 
-    /* File round-trip (existing savestate test convention). */
-    const char *path = "/tmp/opencode/picoemu-test-psram-state.bin";
-    ASSERT_EQ(1, savestate_save_file(path), "psram save file");
-    memset(qdev_psram_data(), 0, TSZ);
-    ASSERT_EQ(1, savestate_load_file(path), "psram load file");
-    ASSERT_EQ(0, memcmp(qdev_psram_data(), pattern, TSZ), "file psram bytes restored");
+    /* File round-trip (existing savestate test convention). Capture
+     * results instead of ASSERTing directly: ASSERT returns at once,
+     * which would skip the global-state restore at the end of this
+     * test and leak membus_rp2350_mode=1 + PSRAM/flash sizing into
+     * every later test (the CI cascade when this path was a missing
+     * private directory). Restore first, then report. */
+    char path[512];
+    test_tmp_path(path, sizeof(path), "psram-state.bin");
+    int file_save_rc = savestate_save_file(path);
+    int file_load_rc = 0;
+    int file_cmp_rc = -1;
+    if (file_save_rc == 1) {
+        memset(qdev_psram_data(), 0, TSZ);
+        file_load_rc = savestate_load_file(path);
+        file_cmp_rc = memcmp(qdev_psram_data(), pattern, TSZ);
+    }
     remove(path);
+    if (file_save_rc != 1 || file_load_rc != 1 || file_cmp_rc != 0) {
+        qdev_psram_configure(0);
+        qdev_xip_ctrl_write32(0, 0);
+        qdev_set_writable_m1(0);
+        qdev_set_flash_size(orig_flash);
+        membus_rp2350_mode = orig_rp2350;
+        ASSERT_EQ(1, file_save_rc, "psram save file");
+        ASSERT_EQ(1, file_load_rc, "psram load file");
+        ASSERT_EQ(0, file_cmp_rc, "file psram bytes restored");
+    }
 
     /* Auto-configure: no -psram configured -> saved size restored. */
     ASSERT_EQ(1, qdev_psram_configure(0), "psram disable for auto-config");

@@ -92,6 +92,8 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
+      - name: Install GDB (not present on the runner image)
+        run: sudo apt-get update && sudo apt-get install -y gdb
       - name: GDB session (break main, backtrace, stepi, detach)
         run: |
           ./build/picoemu web/hello_usb.uf2 -gdb 13347 &
